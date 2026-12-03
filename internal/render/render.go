@@ -391,15 +391,78 @@ type IssueLinkSummary struct {
 
 // ShowPayload is the structured output for `pb show` and `pb next`.
 type ShowPayload struct {
-	Issue     *model.Issue       `json:"issue"`
-	Parent    *IssueLinkSummary  `json:"parent,omitempty"`
-	BlockedBy []IssueLinkSummary `json:"blocked_by,omitempty"`
-	Blocks    []IssueLinkSummary `json:"blocks,omitempty"`
-	Knowledge []knowledge.Item   `json:"knowledge,omitempty"`
+	Issue            *model.Issue       `json:"issue"`
+	Parent           *IssueLinkSummary  `json:"parent,omitempty"`
+	BlockedBy        []IssueLinkSummary `json:"blocked_by,omitempty"`
+	Blocks           []IssueLinkSummary `json:"blocks,omitempty"`
+	Knowledge        []knowledge.Item   `json:"knowledge,omitempty"`
+	KnowledgeOmitted int                `json:"knowledge_omitted,omitempty"`
+}
+
+// KnowledgeTruncationFooter builds the standard footer line when matched knowledge items are capped.
+func KnowledgeTruncationFooter(omitted int, issueID string) string {
+	return fmt.Sprintf("... (+%d more matched items; run 'pb context --issue %s' or 'pb show %s --full-context')\n", omitted, issueID, issueID)
+}
+
+// CapKnowledgeItems trims ranked knowledge items at clean item boundaries so the
+// rendered "Relevant Active Knowledge" section stays within maxTokens (bytes/4).
+func CapKnowledgeItems(items []knowledge.Item, issueID string, full bool, maxTokens int) ([]knowledge.Item, int) {
+	if maxTokens <= 0 || len(items) == 0 {
+		return items, 0
+	}
+	maxBytes := maxTokens * 4
+	const headerBytes = len("\nRelevant Active Knowledge:\n")
+
+	itemLens := make([]int, len(items))
+	totalBytes := headerBytes
+	for i, item := range items {
+		l := len(RenderKnowledgeItems([]knowledge.Item{item}, full))
+		itemLens[i] = l
+		totalBytes += l
+	}
+	if totalBytes <= maxBytes {
+		return items, 0
+	}
+
+	used := headerBytes
+	kept := make([]knowledge.Item, 0, len(items))
+	for i, item := range items {
+		remAfter := len(items) - 1 - i
+		footerLen := 0
+		if remAfter > 0 {
+			footerLen = len(KnowledgeTruncationFooter(remAfter, issueID))
+		}
+		if used+itemLens[i]+footerLen <= maxBytes {
+			kept = append(kept, item)
+			used += itemLens[i]
+			continue
+		}
+		break
+	}
+
+	// If even the #1 highest-ranked item exceeded maxBytes on its own, include it
+	// with a cleanly trimmed summary so explicit/top matches are never completely dropped.
+	if len(kept) == 0 && len(items) > 0 {
+		first := items[0]
+		remAfter := len(items) - 1
+		footerLen := 0
+		if remAfter > 0 {
+			footerLen = len(KnowledgeTruncationFooter(remAfter, issueID))
+		}
+		avail := maxBytes - headerBytes - footerLen - 80
+		if avail > 20 && len(first.Summary) > avail {
+			first.Summary = strings.TrimSpace(first.Summary[:avail]) + "..."
+		}
+		kept = append(kept, first)
+	}
+
+	omitted := len(items) - len(kept)
+	return kept, omitted
 }
 
 // RenderShow formats a full issue with optional parent/dependency/knowledge context.
-func RenderShow(p ShowPayload, includeContext, fullContext bool, maxTokens int) string {
+// explicitMaxTokens only truncates the overall output (including issue body) when > 0.
+func RenderShow(p ShowPayload, includeContext, fullContext bool, explicitMaxTokens int) string {
 	var b strings.Builder
 	iss := p.Issue
 
@@ -469,10 +532,13 @@ func RenderShow(p ShowPayload, includeContext, fullContext bool, maxTokens int) 
 		if len(p.Knowledge) > 0 {
 			b.WriteString("\nRelevant Active Knowledge:\n")
 			b.WriteString(RenderKnowledgeItems(p.Knowledge, fullContext))
+			if p.KnowledgeOmitted > 0 {
+				b.WriteString(KnowledgeTruncationFooter(p.KnowledgeOmitted, iss.ID))
+			}
 		}
 	}
 
-	return TruncateToTokens(b.String(), maxTokens)
+	return TruncateToTokens(b.String(), explicitMaxTokens)
 }
 
 // RenderKnowledgeItems renders matched ADRs (Decision-only unless full) and Rules.

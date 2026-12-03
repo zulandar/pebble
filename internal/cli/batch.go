@@ -362,13 +362,24 @@ func newBatchCmd(app *App) *cobra.Command {
 					updatedIDs = append(updatedIDs, targetID)
 				}
 
-				// Full-graph cycle detection BEFORE writing any file.
-				allSlice := make([]*model.Issue, 0, len(existingIssues))
-				for _, x := range existingIssues {
-					allSlice = append(allSlice, x)
+				// Cycle detection for all issues created or adding blockers in this batch BEFORE writing any file.
+				edgeCheckIDs := make([]string, 0, len(createdIDs)+len(spec.Update))
+				edgeCheckIDs = append(edgeCheckIDs, createdIDs...)
+				for i, upd := range spec.Update {
+					if len(upd.AddBlockers) > 0 {
+						if targetID, err := resolveRef(upd.ID, fmt.Sprintf("update[%d].id", i)); err == nil && targetID != "" {
+							edgeCheckIDs = append(edgeCheckIDs, targetID)
+						}
+					}
 				}
-				if cycle := graph.Build(allSlice).DetectCycle(); cycle != nil {
-					return model.ErrValidation("cycle detected: %s", graph.FormatCycle(cycle))
+				if len(edgeCheckIDs) > 0 {
+					allSlice := make([]*model.Issue, 0, len(existingIssues))
+					for _, x := range existingIssues {
+						allSlice = append(allSlice, x)
+					}
+					if cycle := graph.Build(allSlice).DetectCycleFrom(edgeCheckIDs...); cycle != nil {
+						return model.ErrValidation("cycle detected: %s", graph.FormatCycle(cycle))
+					}
 				}
 
 				if dryRun {

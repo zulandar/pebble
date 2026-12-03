@@ -41,6 +41,9 @@ const (
 	RuleDeprecated = "deprecated"
 )
 
+// DefaultShowContextTokens is the default knowledge-section token cap for `pb show` and `pb next`.
+const DefaultShowContextTokens = 800
+
 // Config represents .pebble/config.yaml.
 type Config struct {
 	Prefix          string `yaml:"prefix" json:"prefix"`
@@ -60,7 +63,7 @@ func DefaultConfig(prefix, adrDir string) Config {
 		Prefix:          prefix,
 		ADRDir:          NormalizePath(adrDir),
 		DefaultLeaseTTL: "2h",
-		TokenBudget:     1200,
+		TokenBudget:     DefaultShowContextTokens,
 	}
 }
 

@@ -334,12 +334,28 @@ func (g *Graph) DetectCycle() []string {
 	for id := range g.Issues {
 		ids = append(ids, id)
 	}
+	return g.DetectCycleFrom(ids...)
+}
+
+// DetectCycleFrom inspects blocked_by (and parent) dependency edges reachable
+// from startIDs and returns the first cycle path [a, b, ..., a], or nil if acyclic.
+// Unrelated cycles in disconnected components are ignored.
+func (g *Graph) DetectCycleFrom(startIDs ...string) []string {
+	if len(startIDs) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(startIDs))
+	for _, id := range startIDs {
+		if _, exists := g.Issues[id]; exists {
+			ids = append(ids, id)
+		}
+	}
 	sort.Strings(ids)
 
 	// 0 = unvisited, 1 = visiting (on stack), 2 = done
-	state := make(map[string]int, len(ids))
+	state := make(map[string]int, len(g.Issues))
 	var stack []string
-	stackPos := make(map[string]int, len(ids))
+	stackPos := make(map[string]int, len(g.Issues))
 
 	var dfs func(u string) []string
 	dfs = func(u string) []string {

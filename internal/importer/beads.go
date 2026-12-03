@@ -95,16 +95,31 @@ func ImportBeadsJSONL(s *store.Store, jsonlPath string) (*ImportResult, error) {
 			priority = 4
 		}
 
+		recID := strings.TrimSpace(rec.ID)
 		parent := strings.TrimSpace(rec.Parent)
+		if parent == recID {
+			parent = ""
+		}
 		discoveredFrom := strings.TrimSpace(rec.DiscoveredFrom)
-		blockedBy := append([]string{}, rec.BlockedBy...)
+		if discoveredFrom == recID {
+			discoveredFrom = ""
+		}
+		var blockedBy []string
+		for _, b := range rec.BlockedBy {
+			bt := strings.TrimSpace(b)
+			if bt != "" && bt != recID {
+				blockedBy = append(blockedBy, bt)
+			}
+		}
 
 		for _, dep := range rec.Dependencies {
 			depTarget := strings.TrimSpace(dep.DependsOnID)
-			if depTarget == "" {
+			if depTarget == "" || depTarget == recID {
 				continue
 			}
 			switch strings.ToLower(strings.TrimSpace(dep.Type)) {
+			case "blocks", "":
+				blockedBy = append(blockedBy, depTarget)
 			case "parent-child", "parent":
 				if parent == "" {
 					parent = depTarget
@@ -113,8 +128,8 @@ func ImportBeadsJSONL(s *store.Store, jsonlPath string) (*ImportResult, error) {
 				if discoveredFrom == "" {
 					discoveredFrom = depTarget
 				}
-			default: // "blocks" or empty
-				blockedBy = append(blockedBy, depTarget)
+			default:
+				// Ignore non-blocking link types (related, relates-to, duplicates, supersedes, replies-to, etc.).
 			}
 		}
 

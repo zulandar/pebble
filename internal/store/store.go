@@ -154,7 +154,7 @@ func Open(startDir string) (*Store, error) {
 				cfg.DefaultLeaseTTL = "2h"
 			}
 			if cfg.TokenBudget <= 0 {
-				cfg.TokenBudget = 1200
+				cfg.TokenBudget = model.DefaultShowContextTokens
 			}
 			return &Store{
 				Root:      cur,

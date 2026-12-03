@@ -217,7 +217,7 @@ func newShowCmd(app *App) *cobra.Command {
 		Short: "Show full issue details with scoped ADR & rule context",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, idx, err := app.openStoreAndIndex()
+			s, idx, err := app.openStoreAndIndex()
 			if err != nil {
 				return err
 			}
@@ -233,7 +233,13 @@ func newShowCmd(app *App) *cobra.Command {
 			}
 			g := graph.Build(allIssues)
 
-			payload, err := buildShowPayload(idx, g, iss, !noContext, fullContext)
+			explicitMax := 0
+			if cmd.Flags().Changed("max-tokens") && maxTokens > 0 {
+				explicitMax = maxTokens
+			}
+			knowledgeBudget := resolveShowKnowledgeBudget(s.Config, explicitMax, fullContext)
+
+			payload, err := buildShowPayload(idx, g, iss, !noContext, fullContext, knowledgeBudget)
 			if err != nil {
 				return err
 			}
@@ -242,24 +248,26 @@ func newShowCmd(app *App) *cobra.Command {
 				return render.WriteJSON(app.Out, payload)
 			}
 
-			fmt.Fprint(app.Out, render.RenderShow(payload, !noContext, fullContext, maxTokens))
+			fmt.Fprint(app.Out, render.RenderShow(payload, !noContext, fullContext, explicitMax))
 			return nil
 		},
 	}
 
 	cmd.Flags().BoolVar(&noContext, "no-context", false, "Omit parent, dependency, and knowledge context")
-	cmd.Flags().BoolVar(&fullContext, "full-context", false, "Include full ADR rationale instead of Decision-only summaries")
-	cmd.Flags().IntVar(&maxTokens, "max-tokens", 0, "Optional maximum token budget")
+	cmd.Flags().BoolVar(&fullContext, "full-context", false, "Include full ADR rationale and all matched knowledge without token capping")
+	cmd.Flags().IntVar(&maxTokens, "max-tokens", 0, "Override token budget (defaults to config token_budget for knowledge section)")
 	return cmd
 }
 
 func newNextCmd(app *App) *cobra.Command {
 	var (
-		claim     bool
-		owner     string
-		ttlStr    string
-		label     string
-		issueType string
+		claim       bool
+		owner       string
+		ttlStr      string
+		label       string
+		issueType   string
+		fullContext bool
+		maxTokens   int
 	)
 
 	cmd := &cobra.Command{
@@ -281,6 +289,12 @@ func newNextCmd(app *App) *cobra.Command {
 			} else {
 				ttl = s.Config.LeaseTTL()
 			}
+
+			explicitMax := 0
+			if cmd.Flags().Changed("max-tokens") && maxTokens > 0 {
+				explicitMax = maxTokens
+			}
+			knowledgeBudget := resolveShowKnowledgeBudget(s.Config, explicitMax, fullContext)
 
 			var payload render.ShowPayload
 			run := func() error {
@@ -327,7 +341,7 @@ func newNextCmd(app *App) *cobra.Command {
 					}
 				}
 
-				payload, err = buildShowPayload(idx, g, selected, true, false)
+				payload, err = buildShowPayload(idx, g, selected, true, fullContext, knowledgeBudget)
 				return err
 			}
 
@@ -344,7 +358,7 @@ func newNextCmd(app *App) *cobra.Command {
 			if app.JSON {
 				return render.WriteJSON(app.Out, payload)
 			}
-			fmt.Fprint(app.Out, render.RenderShow(payload, true, false, 0))
+			fmt.Fprint(app.Out, render.RenderShow(payload, true, fullContext, explicitMax))
 			return nil
 		},
 	}
@@ -354,6 +368,8 @@ func newNextCmd(app *App) *cobra.Command {
 	cmd.Flags().StringVar(&ttlStr, "ttl", "", "Lease duration (default from config.yaml, e.g. 2h)")
 	cmd.Flags().StringVar(&label, "label", "", "Filter by label")
 	cmd.Flags().StringVar(&issueType, "type", "", "Filter by type")
+	cmd.Flags().BoolVar(&fullContext, "full-context", false, "Include full ADR rationale and all matched knowledge without token capping")
+	cmd.Flags().IntVar(&maxTokens, "max-tokens", 0, "Override token budget (defaults to config token_budget for knowledge section)")
 	return cmd
 }
 
@@ -460,9 +476,9 @@ func newNewCmd(app *App) *cobra.Command {
 					return err
 				}
 
-				// Verify no cycle introduced.
+				// Verify no cycle introduced by the new issue's edges.
 				tentative := append(allIssues, created)
-				if cycle := graph.Build(tentative).DetectCycle(); cycle != nil {
+				if cycle := graph.Build(tentative).DetectCycleFrom(created.ID); cycle != nil {
 					return model.ErrValidation("cycle detected: %s", graph.FormatCycle(cycle))
 				}
 
@@ -641,7 +657,8 @@ func newUpdateCmd(app *App) *cobra.Command {
 					iss.BlockedBy = removeStrings(iss.BlockedBy, splitCommaFlags(rmBlockers))
 				}
 
-				// Rebuild tentative graph with updated issue to verify cycles and blocker status.
+				// Rebuild tentative graph with updated issue to verify blocker status
+				// and (only when adding blockers) cycle-freedom reachable from iss.ID.
 				tentative := make([]*model.Issue, 0, len(allIssues))
 				for _, x := range allIssues {
 					if x.ID == iss.ID {
@@ -651,8 +668,10 @@ func newUpdateCmd(app *App) *cobra.Command {
 					}
 				}
 				tg := graph.Build(tentative)
-				if cycle := tg.DetectCycle(); cycle != nil {
-					return model.ErrValidation("cycle detected: %s", graph.FormatCycle(cycle))
+				if len(addBlockers) > 0 {
+					if cycle := tg.DetectCycleFrom(iss.ID); cycle != nil {
+						return model.ErrValidation("cycle detected: %s", graph.FormatCycle(cycle))
+					}
 				}
 
 				if claim {

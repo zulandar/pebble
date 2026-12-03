@@ -176,7 +176,20 @@ func findRuleOrSuggest(idx *index.Index, key string) (*model.Rule, error) {
 	return nil, model.ErrNotFound("rule %q not found. Run 'pb rule list' to see existing rules.", key)
 }
 
-func buildShowPayload(idx *index.Index, g *graph.Graph, iss *model.Issue, includeContext, fullContext bool) (render.ShowPayload, error) {
+func resolveShowKnowledgeBudget(cfg model.Config, explicitMaxTokens int, fullContext bool) int {
+	if fullContext {
+		return 0
+	}
+	if explicitMaxTokens > 0 {
+		return explicitMaxTokens
+	}
+	if cfg.TokenBudget > 0 {
+		return cfg.TokenBudget
+	}
+	return model.DefaultShowContextTokens
+}
+
+func buildShowPayload(idx *index.Index, g *graph.Graph, iss *model.Issue, includeContext, fullContext bool, knowledgeMaxTokens int) (render.ShowPayload, error) {
 	payload := render.ShowPayload{
 		Issue: iss,
 	}
@@ -218,13 +231,20 @@ func buildShowPayload(idx *index.Index, g *graph.Graph, iss *model.Issue, includ
 		if err != nil {
 			return payload, err
 		}
-		payload.Knowledge = knowledge.Retrieve(adrs, rules, nil, nil, knowledge.QueryOptions{
+		matched := knowledge.Retrieve(adrs, rules, nil, nil, knowledge.QueryOptions{
 			ExplicitADRs: iss.ADRs,
 			Files:        iss.Files,
 			Tags:         iss.Labels,
 			Full:         fullContext,
 			RequireMatch: true,
 		})
+		if !fullContext && knowledgeMaxTokens > 0 {
+			kept, omitted := render.CapKnowledgeItems(matched, iss.ID, fullContext, knowledgeMaxTokens)
+			payload.Knowledge = kept
+			payload.KnowledgeOmitted = omitted
+		} else {
+			payload.Knowledge = matched
+		}
 	}
 
 	return payload, nil
