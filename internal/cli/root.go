@@ -18,6 +18,7 @@ import (
 // App holds runtime I/O and configuration for CLI execution (easily injectable in tests).
 type App struct {
 	WorkDir string
+	HomeDir string
 	In      io.Reader
 	Out     io.Writer
 	Err     io.Writer
@@ -57,7 +58,7 @@ func NewRootCmd(app *App) *cobra.Command {
 	root.SetErr(app.Err)
 
 	root.PersistentFlags().BoolVar(&app.JSON, "json", false, "Emit strict JSON output to stdout")
-	root.PersistentFlags().StringVar(&app.WorkDir, "dir", app.WorkDir, "Working directory / repository path")
+	root.PersistentFlags().StringVarP(&app.WorkDir, "cwd", "C", app.WorkDir, "Working directory / repository path")
 
 	root.AddCommand(
 		newInitCmd(app),
@@ -74,6 +75,8 @@ func NewRootCmd(app *App) *cobra.Command {
 		newRuleCmd(app),
 		newContextCmd(app),
 		newImportCmd(app),
+		newSkillCmd(app),
+		newVersionCmd(app),
 	)
 
 	return root

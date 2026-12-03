@@ -9,17 +9,75 @@ A lean, Git-native, dependency-aware **issue tracker + Architecture Decision Rec
 
 ---
 
-## Install & Build
+## Install
 
-```bash
-CGO_ENABLED=0 go build -o pb ./cmd/pb
+### Windows (PowerShell 5.1 & PowerShell 7)
+
+Install the latest GitHub Release (no admin required; updates User `PATH` idempotently):
+
+```powershell
+irm https://raw.githubusercontent.com/zulandar/pebble/main/scripts/install.ps1 | iex
 ```
 
-Or install directly into `$GOPATH/bin`:
+Build and install locally from source (requires Go 1.23+; works even before a GitHub Release is published):
+
+```powershell
+# From a local checkout:
+.\scripts\install.ps1 -FromSource
+
+# Or directly from GitHub without cloning:
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/zulandar/pebble/main/scripts/install.ps1))) -FromSource
+```
+
+### Linux & macOS
+
+Install the latest GitHub Release into `~/.local/bin`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/zulandar/pebble/main/scripts/install.sh | sh
+```
+
+Build and install locally from source (requires Go 1.23+):
+
+```sh
+# From a local checkout:
+./scripts/install.sh --from-source
+
+# Or directly from GitHub:
+curl -fsSL https://raw.githubusercontent.com/zulandar/pebble/main/scripts/install.sh | sh -s -- --from-source
+```
+
+### Build Manually with `ldflags`
 
 ```bash
-CGO_ENABLED=0 go install ./cmd/pb
+CGO_ENABLED=0 go build -ldflags "-s -w -X github.com/zulandar/pebble/internal/version.Version=v0.1.0 -X github.com/zulandar/pebble/internal/version.Commit=$(git rev-parse --short HEAD) -X github.com/zulandar/pebble/internal/version.Date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" -o pb ./cmd/pb
 ```
+
+---
+
+## Agent Skill Setup (`pb skill`)
+
+Pebble embeds its canonical `SKILL.md` directly inside the `pb` binary (works completely offline and never touches global configs unless explicitly requested with `--global`):
+
+```bash
+# Install to <repo-root>/.agents/skills/pebble/SKILL.md (default; open Agent Skills standard)
+pb skill install
+
+# Install to Claude Code (.claude/skills/pebble/SKILL.md) or both (.agents + .claude)
+pb skill install --target claude
+pb skill install --target all
+
+# Also insert/update a fenced pointer block in <repo-root>/AGENTS.md
+pb skill install --target all --agents-md
+
+# Inspect installation status (missing | up_to_date | outdated_or_modified)
+pb skill status --target all
+
+# Print embedded SKILL.md to stdout
+pb skill print
+```
+
+Use `--dry-run` to preview planned paths without writing, `--dir <path>` to target a custom directory, `--global` for `~/.agents` / `~/.claude`, and `--force` to overwrite a modified `SKILL.md`.
 
 ---
 
@@ -28,6 +86,7 @@ CGO_ENABLED=0 go install ./cmd/pb
 ```bash
 # 1. Initialize in any Git repository
 pb init --prefix app --adr-dir docs/adr
+pb skill install --agents-md
 
 # 2. Draft and ratify an ADR (Decision-only summary is injected into matching issues)
 pb adr new "Use pure-Go SQLite for disposable cache" \
@@ -121,31 +180,8 @@ Every command supports `--json` for strict machine-readable output on stdout (di
 | `pb adr <new\|list\|show\|accept\|reject\|supersede>` | Full ADR lifecycle with human-in-the-loop ratification |
 | `pb rule <set\|get\|list\|rm\|supersede>` | Manage lightweight rules (can graduate to an ADR via `supersede --by ADR-NNNN`) |
 | `pb context [--issue] [--file]... [--tag]... [--query "..."] [--full]` | Unified ranked retrieval across active ADRs & rules |
+| `pb skill <install\|print\|status>` | Install/inspect embedded `SKILL.md` (`--target agents\|claude\|all`, `--agents-md`) |
+| `pb version [--json]` | Print version, commit, build date, and platform |
 | `pb import beads <issues.jsonl>` | Migrate issues from `bd export` JSONL |
 
 **Exit Codes:** `0` success, `1` validation/usage/not-found, `2` lock/lease/blocker conflict, `3` verification command failed.
-
----
-
-## Drop-In LLM `SKILL.md` Snippet
-
-Drop this snippet into your agent skill or project instructions (`SKILL.md` / `AGENTS.md`):
-
-````markdown
----
-name: pebble
-description: Track tasks, dependencies, ADRs, and scoped codebase rules using the `pb` CLI.
----
-
-# Working with Pebble (`pb`)
-
-1. **Start of session / after compaction:** Run `pb prime` to see counts, pending proposed ADRs, active work, and top ready issues in <600 tokens.
-2. **Claim next task:** Run `pb next --claim --owner <your-name>` to atomically claim the #1 transitively ready issue and hydrate its Decision-only ADRs and scoped rules.
-3. **Inspect scoped constraints before editing files:** Run `pb context --file <path>` (or `pb show <id>`). Run `pb adr show <ADR-ID>` only if you need the full rationale beyond the Decision summary.
-4. **Create structured plans in one turn:** Use `pb batch` with `$ref` placeholders for epics, subtasks, and `blocked_by` edges.
-5. **Capture durable knowledge:**
-   - Quick empirical gotcha/invariant -> `pb rule set <slug> --title "..." --globs "..." --tags "..." --body "..."`
-   - Formal architectural decision (human-ratified) -> `pb adr new "<title>" --summary "..." --context "..." --decision "..." --globs "..."` (stays `proposed` until human runs `pb adr accept`).
-6. **Finish work:** Run `pb close <id> --run-verify --commit auto --reason "..." --suggest-next`.
-7. **Always use `--json` when parsing outputs programmatically.** Never manually edit `.pebble/.cache/index.db`.
-````
