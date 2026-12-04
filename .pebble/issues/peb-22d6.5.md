@@ -1,7 +1,7 @@
 ---
 id: peb-22d6.5
 title: 'Wave 5: Tests, Parity Checks & Docs'
-status: open
+status: in_progress
 type: feature
 priority: 0
 parent: peb-22d6
@@ -19,8 +19,10 @@ files:
   - README.md
 verify:
   - go test -race ./...
+owner: agent-builder
+lease_until: "2026-12-04T21:13:07Z"
 created_at: "2026-12-04T16:57:52Z"
-updated_at: "2026-12-04T16:57:52Z"
+updated_at: "2026-12-04T17:13:07Z"
 ---
 
 ## Description

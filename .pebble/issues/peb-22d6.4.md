@@ -1,7 +1,7 @@
 ---
 id: peb-22d6.4
 title: 'Wave 4: Headless Orchestration CLI Commands & One-Command Migration'
-status: in_progress
+status: closed
 type: feature
 priority: 0
 parent: peb-22d6
@@ -23,9 +23,11 @@ files:
 verify:
   - go test -race ./...
 owner: agent-builder
-lease_until: "2026-12-04T21:10:30Z"
 created_at: "2026-12-04T16:57:52Z"
-updated_at: "2026-12-04T17:10:30Z"
+updated_at: "2026-12-04T17:13:06Z"
+closed_at: "2026-12-04T17:13:06Z"
+close_reason: Headless --json CLI commands (context <issue-key>, issue claim/signoff, turn start/complete, review submit/barrier) and idempotent pb import markdown verified with go test -race ./...
+verified_commit: bf33f85
 ---
 
 ## Description
