@@ -1,7 +1,7 @@
 ---
 id: peb-22d6.2
 title: 'Wave 2: PostgreSQL Schema, Embedded Migrations & Full-Text Search'
-status: in_progress
+status: closed
 type: feature
 priority: 0
 parent: peb-22d6
@@ -22,9 +22,11 @@ files:
 verify:
   - go test -race ./...
 owner: agent-builder
-lease_until: "2026-12-04T21:04:39Z"
 created_at: "2026-12-04T16:57:52Z"
-updated_at: "2026-12-04T17:04:39Z"
+updated_at: "2026-12-04T17:07:30Z"
+closed_at: "2026-12-04T17:07:30Z"
+close_reason: Multi-project Postgres schema, embedded migrations, pb db migrate, tsvector+GIN FTS, and PR-staged rule/ADR visibility verified with go test -race ./...
+verified_commit: 3e1256c
 ---
 
 ## Description

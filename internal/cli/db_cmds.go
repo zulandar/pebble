@@ -18,6 +18,7 @@ func newDBCmd(app *App) *cobra.Command {
 
 	dbCmd.AddCommand(
 		newDBMigrateCmd(app),
+		newDBSetupRolesCmd(app),
 	)
 	return dbCmd
 }
@@ -62,6 +63,34 @@ func newDBMigrateCmd(app *App) *cobra.Command {
 			for _, v := range res.Applied {
 				fmt.Fprintf(app.Out, "  + %s\n", v)
 			}
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&databaseURL, "database-url", "", "PostgreSQL DSN override (defaults to PEBBLE_DATABASE_URL)")
+	return cmd
+}
+
+func newDBSetupRolesCmd(app *App) *cobra.Command {
+	var databaseURL string
+
+	cmd := &cobra.Command{
+		Use:   "setup-roles",
+		Short: "Provision PostgreSQL service roles, least-privilege grants, and Row-Level Security (RLS) policies idempotently",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			dsn, err := app.resolvePostgresDSN(databaseURL)
+			if err != nil {
+				return err
+			}
+			res, err := postgres.SetupRolesDSN(cmd.Context(), dsn)
+			if err != nil {
+				return err
+			}
+			if app.JSON {
+				return render.WriteJSON(app.Out, res)
+			}
+			fmt.Fprintf(app.Out, "Configured %d roles and RLS on %d tables\n", len(res.Roles), len(res.RLSTables))
 			return nil
 		},
 	}
