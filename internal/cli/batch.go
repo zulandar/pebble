@@ -8,8 +8,8 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+	"github.com/zulandar/pebble/internal/backend"
 	"github.com/zulandar/pebble/internal/graph"
-	"github.com/zulandar/pebble/internal/index"
 	"github.com/zulandar/pebble/internal/model"
 	"github.com/zulandar/pebble/internal/render"
 	"github.com/zulandar/pebble/internal/store"
@@ -49,27 +49,23 @@ func newBatchCmd(app *App) *cobra.Command {
 				return model.ErrValidation("batch spec must contain at least one 'create' or 'update' entry")
 			}
 
-			s, err := app.openStore()
+			ctx := cmd.Context()
+			st, err := app.openBackend(ctx)
 			if err != nil {
 				return err
 			}
+			defer st.Close()
 
 			var refMap map[string]string
 			var createdIDs []string
 			var updatedIDs []string
 
-			execBatch := func() error {
-				idx, err := index.OpenAndSync(s)
+			execBatch := func(tx backend.Store) error {
+				allExisting, err := tx.AllIssues(ctx)
 				if err != nil {
 					return err
 				}
-				defer idx.Close()
-
-				allExisting, err := idx.AllIssues()
-				if err != nil {
-					return err
-				}
-				allADRs, err := idx.AllADRs()
+				allADRs, err := tx.AllADRs(ctx, backend.ADRListOptions{IncludeInactive: true, IncludeGlobal: true})
 				if err != nil {
 					return err
 				}
@@ -138,7 +134,7 @@ func newBatchCmd(app *App) *cobra.Command {
 						}
 					}
 
-					id, err := s.GenerateIssueID(existingIDs, item.Title, resolvedParent)
+					id, err := tx.GenerateIssueID(ctx, existingIDs, item.Title, resolvedParent)
 					if err != nil {
 						return err
 					}
@@ -174,6 +170,7 @@ func newBatchCmd(app *App) *cobra.Command {
 
 				now := app.now()
 				nowStr := model.FormatTimeUTC(now)
+				createdSet := make(map[string]bool)
 				toWrite := make(map[string]*model.Issue)
 
 				// Build all created issues in memory first.
@@ -266,6 +263,7 @@ func newBatchCmd(app *App) *cobra.Command {
 					}
 					existingIssues[id] = iss
 					toWrite[id] = iss
+					createdSet[id] = true
 					createdIDs = append(createdIDs, id)
 				}
 
@@ -362,7 +360,7 @@ func newBatchCmd(app *App) *cobra.Command {
 					updatedIDs = append(updatedIDs, targetID)
 				}
 
-				// Cycle detection for all issues created or adding blockers in this batch BEFORE writing any file.
+				// Cycle detection for all issues created or adding blockers in this batch BEFORE writing.
 				edgeCheckIDs := make([]string, 0, len(createdIDs)+len(spec.Update))
 				edgeCheckIDs = append(edgeCheckIDs, createdIDs...)
 				for i, upd := range spec.Update {
@@ -386,26 +384,35 @@ func newBatchCmd(app *App) *cobra.Command {
 					return nil
 				}
 
-				// Deterministic write order.
+				// Deterministic write order: create all new issues first (so FK blocker edges can be wired), then update.
 				writeIDs := make([]string, 0, len(toWrite))
 				for id := range toWrite {
 					writeIDs = append(writeIDs, id)
 				}
 				sort.Strings(writeIDs)
 				for _, id := range writeIDs {
-					if err := s.WriteIssue(toWrite[id]); err != nil {
-						return err
+					if createdSet[id] {
+						if _, err := tx.CreateIssue(ctx, toWrite[id]); err != nil {
+							return err
+						}
 					}
 				}
-				return idx.Sync()
+				for _, id := range writeIDs {
+					if !createdSet[id] {
+						if _, err := tx.UpdateIssue(ctx, toWrite[id]); err != nil {
+							return err
+						}
+					}
+				}
+				return nil
 			}
 
 			if dryRun {
-				if err := execBatch(); err != nil {
+				if err := execBatch(st); err != nil {
 					return err
 				}
 			} else {
-				if err := s.WithWriteLock(execBatch); err != nil {
+				if err := st.WithTx(ctx, execBatch); err != nil {
 					return err
 				}
 			}

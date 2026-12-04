@@ -172,7 +172,7 @@ func Retrieve(
 	var items []Item
 
 	for _, adr := range adrs {
-		if !opts.IncludeInactive && adr.Status != model.ADRAccepted {
+		if !opts.IncludeInactive && !model.IsActiveADRStatus(adr.Status) {
 			continue
 		}
 		_, isExplicit := explicitSet[adr.ID]

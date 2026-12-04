@@ -5,6 +5,7 @@ import (
 	"sort"
 
 	"github.com/spf13/cobra"
+	"github.com/zulandar/pebble/internal/backend"
 	"github.com/zulandar/pebble/internal/graph"
 	"github.com/zulandar/pebble/internal/index"
 	"github.com/zulandar/pebble/internal/model"
@@ -56,21 +57,22 @@ func newPrimeCmd(app *App) *cobra.Command {
 		Short: "Ultra-compact session bootstrap & compaction recovery summary",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, idx, err := app.openStoreAndIndex()
+			ctx := cmd.Context()
+			st, err := app.openBackend(ctx)
 			if err != nil {
 				return err
 			}
-			defer idx.Close()
+			defer st.Close()
 
-			issues, err := idx.AllIssues()
+			issues, err := st.AllIssues(ctx)
 			if err != nil {
 				return err
 			}
-			adrs, err := idx.AllADRs()
+			adrs, err := st.AllADRs(ctx, backend.ADRListOptions{IncludeInactive: true, IncludeGlobal: true})
 			if err != nil {
 				return err
 			}
-			rules, err := idx.AllRules()
+			rules, err := st.AllRules(ctx, backend.RuleListOptions{IncludeGlobal: true})
 			if err != nil {
 				return err
 			}
@@ -83,12 +85,15 @@ func newPrimeCmd(app *App) *cobra.Command {
 			var inProg []render.PrimeInProgressIssue
 			for _, iss := range issues {
 				switch iss.Status {
-				case model.StatusOpen:
+				case model.StatusOpen, model.StatusTriaged, model.StatusChangesRequested:
 					counts.Open++
 					if g.IsBlocked(iss.ID) {
 						counts.Blocked++
 					}
-				case model.StatusInProgress:
+				case model.StatusBlocked:
+					counts.Open++
+					counts.Blocked++
+				case model.StatusInProgress, model.StatusInReview, model.StatusApproved:
 					counts.InProgress++
 					inProg = append(inProg, render.PrimeInProgressIssue{
 						ID:           iss.ID,
@@ -98,7 +103,7 @@ func newPrimeCmd(app *App) *cobra.Command {
 						LeaseUntil:   iss.LeaseUntil,
 						LeaseExpired: iss.IsLeaseExpired(now),
 					})
-				case model.StatusClosed:
+				case model.StatusClosed, model.StatusSignedOff:
 					counts.Closed++
 				case model.StatusDeferred:
 					counts.Deferred++
@@ -115,10 +120,10 @@ func newPrimeCmd(app *App) *cobra.Command {
 
 			var proposed []render.PrimeProposedADR
 			for _, a := range adrs {
-				switch a.Status {
-				case model.ADRAccepted:
+				switch {
+				case model.IsActiveADRStatus(a.Status):
 					counts.ADRsAccepted++
-				case model.ADRProposed:
+				case a.Status == model.ADRProposed:
 					counts.ADRsProposed++
 					proposed = append(proposed, render.PrimeProposedADR{
 						ID:    a.ID,

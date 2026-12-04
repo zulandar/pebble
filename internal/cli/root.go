@@ -1,14 +1,16 @@
 package cli
 
 import (
+	"context"
 	"io"
 	"os"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/zulandar/pebble/internal/backend"
+	"github.com/zulandar/pebble/internal/backend/markdown"
 	"github.com/zulandar/pebble/internal/graph"
-	"github.com/zulandar/pebble/internal/index"
 	"github.com/zulandar/pebble/internal/knowledge"
 	"github.com/zulandar/pebble/internal/model"
 	"github.com/zulandar/pebble/internal/render"
@@ -17,14 +19,24 @@ import (
 
 // App holds runtime I/O and configuration for CLI execution (easily injectable in tests).
 type App struct {
-	WorkDir string
-	HomeDir string
-	In      io.Reader
-	Out     io.Writer
-	Err     io.Writer
-	JSON    bool
-	Now     func() time.Time
+	WorkDir     string
+	HomeDir     string
+	Backend     string
+	DatabaseURL string
+	Project     string
+	In          io.Reader
+	Out         io.Writer
+	Err         io.Writer
+	JSON        bool
+	Now         func() time.Time
+	Getenv      func(string) string
+
+	// PostgresOpener can be injected (and is wired in backend_postgres.go once Wave 2 lands).
+	PostgresOpener func(ctx context.Context, rc *backend.ResolvedConfig) (backend.Store, error)
 }
+
+// defaultPostgresOpener is registered by the PostgreSQL backend wiring when available.
+var defaultPostgresOpener func(ctx context.Context, rc *backend.ResolvedConfig) (backend.Store, error)
 
 func DefaultApp() *App {
 	cwd, _ := os.Getwd()
@@ -34,6 +46,7 @@ func DefaultApp() *App {
 		Out:     os.Stdout,
 		Err:     os.Stderr,
 		Now:     time.Now,
+		Getenv:  os.Getenv,
 	}
 }
 
@@ -42,6 +55,13 @@ func (a *App) now() time.Time {
 		return a.Now().UTC()
 	}
 	return time.Now().UTC()
+}
+
+func (a *App) getenv(key string) string {
+	if a.Getenv != nil {
+		return a.Getenv(key)
+	}
+	return os.Getenv(key)
 }
 
 // NewRootCmd constructs the complete `pb` Cobra command tree.
@@ -59,6 +79,8 @@ func NewRootCmd(app *App) *cobra.Command {
 
 	root.PersistentFlags().BoolVar(&app.JSON, "json", false, "Emit strict JSON output to stdout")
 	root.PersistentFlags().StringVarP(&app.WorkDir, "cwd", "C", app.WorkDir, "Working directory / repository path")
+	root.PersistentFlags().StringVar(&app.Backend, "backend", app.Backend, "Storage backend override (markdown|postgres; env PEBBLE_BACKEND)")
+	root.PersistentFlags().StringVar(&app.Project, "project", app.Project, "Project slug override for postgres backend (env PEBBLE_PROJECT)")
 
 	root.AddCommand(
 		newInitCmd(app),
@@ -82,7 +104,40 @@ func NewRootCmd(app *App) *cobra.Command {
 	return root
 }
 
-func (a *App) openStore() (*store.Store, error) {
+func (a *App) resolveConfig() (*backend.ResolvedConfig, error) {
+	return backend.ResolveConfig(backend.ResolveOptions{
+		WorkDir:             a.WorkDir,
+		BackendOverride:     a.Backend,
+		DatabaseURLOverride: a.DatabaseURL,
+		ProjectOverride:     a.Project,
+		Getenv:              a.getenv,
+	})
+}
+
+func (a *App) openBackend(ctx context.Context) (backend.Store, error) {
+	rc, err := a.resolveConfig()
+	if err != nil {
+		return nil, err
+	}
+	switch rc.Backend {
+	case model.BackendMarkdown:
+		return markdown.Open(rc.RepoRoot)
+	case model.BackendPostgres:
+		opener := a.PostgresOpener
+		if opener == nil {
+			opener = defaultPostgresOpener
+		}
+		if opener == nil {
+			return nil, model.ErrValidation("postgres backend driver is not configured")
+		}
+		return opener(ctx, rc)
+	default:
+		return nil, model.ErrValidation("unsupported backend %q", rc.Backend)
+	}
+}
+
+// openMarkdownStore opens the local filesystem Markdown store directly (used by init & beads import).
+func (a *App) openMarkdownStore() (*store.Store, error) {
 	dir := a.WorkDir
 	if dir == "" {
 		var err error
@@ -94,27 +149,15 @@ func (a *App) openStore() (*store.Store, error) {
 	return store.Open(dir)
 }
 
-func (a *App) openStoreAndIndex() (*store.Store, *index.Index, error) {
-	s, err := a.openStore()
-	if err != nil {
-		return nil, nil, err
-	}
-	idx, err := index.OpenAndSync(s)
-	if err != nil {
-		return nil, nil, err
-	}
-	return s, idx, nil
-}
-
-func findIssueOrSuggest(idx *index.Index, id string) (*model.Issue, error) {
-	iss, err := idx.GetIssue(id)
+func findIssueOrSuggest(ctx context.Context, st backend.Store, id string) (*model.Issue, error) {
+	iss, err := st.GetIssue(ctx, id)
 	if err != nil {
 		return nil, err
 	}
 	if iss != nil {
 		return iss, nil
 	}
-	all, err := idx.AllIssues()
+	all, err := st.AllIssues(ctx)
 	if err != nil {
 		return nil, model.ErrNotFound("issue %q not found. Run 'pb list' to see all issues.", id)
 	}
@@ -128,19 +171,19 @@ func findIssueOrSuggest(idx *index.Index, id string) (*model.Issue, error) {
 	return nil, model.ErrNotFound("issue %q not found. Run 'pb list' to see all issues.", id)
 }
 
-func findADROrSuggest(idx *index.Index, rawID string) (*model.ADR, error) {
+func findADROrSuggest(ctx context.Context, st backend.Store, rawID string) (*model.ADR, error) {
 	normID, err := model.NormalizeADRID(rawID)
 	if err != nil {
 		return nil, err
 	}
-	adr, err := idx.GetADR(normID)
+	adr, err := st.GetADR(ctx, normID)
 	if err != nil {
 		return nil, err
 	}
 	if adr != nil {
 		return adr, nil
 	}
-	all, err := idx.AllADRs()
+	all, err := st.AllADRs(ctx, backend.ADRListOptions{IncludeInactive: true, IncludeGlobal: true})
 	if err != nil {
 		return nil, model.ErrNotFound("ADR %q not found. Run 'pb adr list' to see existing ADRs.", normID)
 	}
@@ -154,15 +197,15 @@ func findADROrSuggest(idx *index.Index, rawID string) (*model.ADR, error) {
 	return nil, model.ErrNotFound("ADR %q not found. Run 'pb adr list' to see existing ADRs.", normID)
 }
 
-func findRuleOrSuggest(idx *index.Index, key string) (*model.Rule, error) {
-	r, err := idx.GetRule(key)
+func findRuleOrSuggest(ctx context.Context, st backend.Store, key string) (*model.Rule, error) {
+	r, err := st.GetRule(ctx, key)
 	if err != nil {
 		return nil, err
 	}
 	if r != nil {
 		return r, nil
 	}
-	all, err := idx.AllRules()
+	all, err := st.AllRules(ctx, backend.RuleListOptions{IncludeInactive: true, IncludeGlobal: true})
 	if err != nil {
 		return nil, model.ErrNotFound("rule %q not found. Run 'pb rule list' to see existing rules.", key)
 	}
@@ -189,7 +232,7 @@ func resolveShowKnowledgeBudget(cfg model.Config, explicitMaxTokens int, fullCon
 	return model.DefaultShowContextTokens
 }
 
-func buildShowPayload(idx *index.Index, g *graph.Graph, iss *model.Issue, includeContext, fullContext bool, knowledgeMaxTokens int) (render.ShowPayload, error) {
+func buildShowPayload(ctx context.Context, st backend.Store, g *graph.Graph, iss *model.Issue, includeContext, fullContext bool, knowledgeMaxTokens int) (render.ShowPayload, error) {
 	payload := render.ShowPayload{
 		Issue: iss,
 	}
@@ -223,11 +266,11 @@ func buildShowPayload(idx *index.Index, g *graph.Graph, iss *model.Issue, includ
 	}
 
 	if len(iss.ADRs) > 0 || len(iss.Files) > 0 || len(iss.Labels) > 0 {
-		adrs, err := idx.AllADRs()
+		adrs, err := st.AllADRs(ctx, backend.ADRListOptions{IncludeGlobal: true})
 		if err != nil {
 			return payload, err
 		}
-		rules, err := idx.AllRules()
+		rules, err := st.AllRules(ctx, backend.RuleListOptions{IncludeGlobal: true})
 		if err != nil {
 			return payload, err
 		}

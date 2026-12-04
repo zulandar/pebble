@@ -20,7 +20,7 @@ func newImportCmd(app *App) *cobra.Command {
 		Short: "Import a Beads (`bd export`) JSONL file into .pebble/issues/*.md",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			s, err := app.openStore()
+			s, err := app.openMarkdownStore()
 			if err != nil {
 				return err
 			}

@@ -8,12 +8,25 @@ import (
 	"time"
 )
 
+// Backend names.
+const (
+	BackendMarkdown = "markdown"
+	BackendPostgres = "postgres"
+)
+
 // Issue status values.
 const (
-	StatusOpen       = "open"
-	StatusInProgress = "in_progress"
-	StatusClosed     = "closed"
-	StatusDeferred   = "deferred"
+	StatusOpen             = "open"
+	StatusTriaged          = "triaged"
+	StatusInProgress       = "in_progress"
+	StatusInReview         = "in_review"
+	StatusChangesRequested = "changes_requested"
+	StatusApproved         = "approved"
+	StatusSignedOff        = "signed_off"
+	StatusBlocked          = "blocked"
+	StatusNeedsHuman       = "needs_human"
+	StatusClosed           = "closed"
+	StatusDeferred         = "deferred"
 )
 
 // Issue type values.
@@ -29,6 +42,7 @@ const (
 const (
 	ADRProposed   = "proposed"
 	ADRAccepted   = "accepted"
+	ADRActive     = "active"
 	ADRDeprecated = "deprecated"
 	ADRSuperseded = "superseded"
 	ADRRejected   = "rejected"
@@ -36,9 +50,11 @@ const (
 
 // Rule status values.
 const (
+	RuleProposed   = "proposed"
 	RuleActive     = "active"
 	RuleSuperseded = "superseded"
 	RuleDeprecated = "deprecated"
+	RuleRejected   = "rejected"
 )
 
 // DefaultShowContextTokens is the default knowledge-section token cap for `pb show` and `pb next`.
@@ -50,6 +66,9 @@ type Config struct {
 	ADRDir          string `yaml:"adr_dir" json:"adr_dir"`
 	DefaultLeaseTTL string `yaml:"default_lease_ttl" json:"default_lease_ttl"`
 	TokenBudget     int    `yaml:"token_budget" json:"token_budget"`
+	Backend         string `yaml:"backend,omitempty" json:"backend,omitempty"`
+	DatabaseURL     string `yaml:"database_url,omitempty" json:"database_url,omitempty"`
+	Project         string `yaml:"project,omitempty" json:"project,omitempty"`
 }
 
 func DefaultConfig(prefix, adrDir string) Config {
@@ -101,6 +120,15 @@ type Issue struct {
 	CloseReason    string   `yaml:"close_reason,omitempty" json:"close_reason,omitempty"`
 	VerifiedCommit string   `yaml:"verified_commit,omitempty" json:"verified_commit,omitempty"`
 
+	// Multi-project orchestration metadata (primarily used by the PostgreSQL backend).
+	AssignedRole    string `yaml:"assigned_role,omitempty" json:"assigned_role,omitempty"`
+	TurnCount       int    `yaml:"turn_count,omitempty" json:"turn_count,omitempty"`
+	MaxTurns        int    `yaml:"max_turns,omitempty" json:"max_turns,omitempty"`
+	ForgejoPRNumber int    `yaml:"forgejo_pr_number,omitempty" json:"forgejo_pr_number,omitempty"`
+	PRBranch        string `yaml:"pr_branch,omitempty" json:"pr_branch,omitempty"`
+	BaseBranch      string `yaml:"base_branch,omitempty" json:"base_branch,omitempty"`
+	ActiveHeadSHA   string `yaml:"active_head_sha,omitempty" json:"active_head_sha,omitempty"`
+
 	Body string `yaml:"-" json:"body,omitempty"`
 	Path string `yaml:"-" json:"-"`
 }
@@ -120,6 +148,8 @@ type ADR struct {
 	CreatedAt    string   `yaml:"created_at" json:"created_at"`
 	UpdatedAt    string   `yaml:"updated_at" json:"updated_at"`
 	DecidedAt    string   `yaml:"decided_at,omitempty" json:"decided_at,omitempty"`
+	PRNumber     int      `yaml:"pr_number,omitempty" json:"pr_number,omitempty"`
+	Global       bool     `yaml:"global,omitempty" json:"global,omitempty"`
 
 	Body string `yaml:"-" json:"body,omitempty"`
 	Path string `yaml:"-" json:"-"`
@@ -135,6 +165,8 @@ type Rule struct {
 	SupersededBy string   `yaml:"superseded_by,omitempty" json:"superseded_by,omitempty"`
 	SourceIssue  string   `yaml:"source_issue,omitempty" json:"source_issue,omitempty"`
 	UpdatedAt    string   `yaml:"updated_at" json:"updated_at"`
+	PRNumber     int      `yaml:"pr_number,omitempty" json:"pr_number,omitempty"`
+	Global       bool     `yaml:"global,omitempty" json:"global,omitempty"`
 
 	Body     string `yaml:"-" json:"body,omitempty"`
 	ByteSize int    `yaml:"-" json:"byte_size,omitempty"`
@@ -187,10 +219,17 @@ type BatchUpdateItem struct {
 
 func ValidIssueStatus(s string) bool {
 	switch s {
-	case StatusOpen, StatusInProgress, StatusClosed, StatusDeferred:
+	case StatusOpen, StatusTriaged, StatusInProgress, StatusInReview,
+		StatusChangesRequested, StatusApproved, StatusSignedOff,
+		StatusBlocked, StatusNeedsHuman, StatusClosed, StatusDeferred:
 		return true
 	}
 	return false
+}
+
+// IsTerminalIssueStatus reports whether an issue is completed (closed or signed_off).
+func IsTerminalIssueStatus(s string) bool {
+	return s == StatusClosed || s == StatusSignedOff
 }
 
 func ValidIssueType(t string) bool {
@@ -203,15 +242,20 @@ func ValidIssueType(t string) bool {
 
 func ValidADRStatus(s string) bool {
 	switch s {
-	case ADRProposed, ADRAccepted, ADRDeprecated, ADRSuperseded, ADRRejected:
+	case ADRProposed, ADRAccepted, ADRActive, ADRDeprecated, ADRSuperseded, ADRRejected:
 		return true
 	}
 	return false
 }
 
+// IsActiveADRStatus reports whether an ADR is active/ratified (accepted in Markdown or active in Postgres).
+func IsActiveADRStatus(s string) bool {
+	return s == ADRAccepted || s == ADRActive
+}
+
 func ValidRuleStatus(s string) bool {
 	switch s {
-	case RuleActive, RuleSuperseded, RuleDeprecated:
+	case RuleProposed, RuleActive, RuleSuperseded, RuleDeprecated, RuleRejected:
 		return true
 	}
 	return false
@@ -225,7 +269,7 @@ func (i *Issue) Validate() error {
 		return ErrValidation("issue title is required")
 	}
 	if !ValidIssueStatus(i.Status) {
-		return ErrValidation("invalid issue status %q (must be open, in_progress, closed, or deferred)", i.Status)
+		return ErrValidation("invalid issue status %q", i.Status)
 	}
 	if !ValidIssueType(i.Type) {
 		return ErrValidation("invalid issue type %q (must be task, bug, feature, epic, or chore)", i.Type)

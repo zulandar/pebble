@@ -6,7 +6,7 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
-	"github.com/zulandar/pebble/internal/index"
+	"github.com/zulandar/pebble/internal/backend"
 	"github.com/zulandar/pebble/internal/knowledge"
 	"github.com/zulandar/pebble/internal/model"
 	"github.com/zulandar/pebble/internal/render"
@@ -40,6 +40,8 @@ func newADRNewCmd(app *App) *cobra.Command {
 		tags         []string
 		globs        []string
 		sourceIssue  string
+		prNumber     int
+		global       bool
 		accept       bool
 	)
 
@@ -53,26 +55,22 @@ func newADRNewCmd(app *App) *cobra.Command {
 				return model.ErrValidation("ADR title cannot be empty")
 			}
 
-			s, err := app.openStore()
+			ctx := cmd.Context()
+			st, err := app.openBackend(ctx)
 			if err != nil {
 				return err
 			}
+			defer st.Close()
 
 			var created *model.ADR
-			err = s.WithWriteLock(func() error {
-				idx, err := index.OpenAndSync(s)
-				if err != nil {
-					return err
-				}
-				defer idx.Close()
-
+			err = st.WithTx(ctx, func(tx backend.Store) error {
 				if sourceIssue != "" {
-					if _, err := findIssueOrSuggest(idx, sourceIssue); err != nil {
+					if _, err := findIssueOrSuggest(ctx, tx, sourceIssue); err != nil {
 						return err
 					}
 				}
 
-				nextNum, err := s.NextADRNumber()
+				nextNum, err := tx.NextADRNumber(ctx)
 				if err != nil {
 					return err
 				}
@@ -81,7 +79,11 @@ func newADRNewCmd(app *App) *cobra.Command {
 				status := model.ADRProposed
 				decidedAt := ""
 				if accept {
-					status = model.ADRAccepted
+					if tx.BackendName() == model.BackendPostgres {
+						status = model.ADRActive
+					} else {
+						status = model.ADRAccepted
+					}
 					decidedAt = nowStr
 				}
 
@@ -96,12 +98,16 @@ func newADRNewCmd(app *App) *cobra.Command {
 					CreatedAt:   nowStr,
 					UpdatedAt:   nowStr,
 					DecidedAt:   decidedAt,
+					PRNumber:    prNumber,
+					Global:      global,
 					Body:        store.BuildADRBody(contextText, decision, alternatives, consequences),
 				}
-				if err := s.WriteADR(created); err != nil {
+				saved, err := tx.SaveADR(ctx, created)
+				if err != nil {
 					return err
 				}
-				return idx.Sync()
+				created = saved
+				return nil
 			})
 			if err != nil {
 				return err
@@ -110,7 +116,11 @@ func newADRNewCmd(app *App) *cobra.Command {
 			if app.JSON {
 				return render.WriteJSON(app.Out, created)
 			}
-			fmt.Fprintf(app.Out, "Created %s [%s]: %s (%s)\n", created.ID, created.Status, created.Title, created.Path)
+			if created.Path != "" {
+				fmt.Fprintf(app.Out, "Created %s [%s]: %s (%s)\n", created.ID, created.Status, created.Title, created.Path)
+			} else {
+				fmt.Fprintf(app.Out, "Created %s [%s]: %s\n", created.ID, created.Status, created.Title)
+			}
 			return nil
 		},
 	}
@@ -123,7 +133,9 @@ func newADRNewCmd(app *App) *cobra.Command {
 	cmd.Flags().StringSliceVar(&tags, "tags", nil, "Tags (comma-separated or repeatable)")
 	cmd.Flags().StringSliceVar(&globs, "globs", nil, "File glob patterns (comma-separated or repeatable)")
 	cmd.Flags().StringVar(&sourceIssue, "source-issue", "", "Originating issue ID")
-	cmd.Flags().BoolVar(&accept, "accept", false, "Immediately ratify with status=accepted")
+	cmd.Flags().IntVar(&prNumber, "pr-number", 0, "Associated pull request number (PR-staged governance)")
+	cmd.Flags().BoolVar(&global, "global", false, "Scope ADR globally across all projects (postgres backend)")
+	cmd.Flags().BoolVar(&accept, "accept", false, "Immediately ratify with status=accepted/active")
 	return cmd
 }
 
@@ -138,21 +150,32 @@ func newADRListCmd(app *App) *cobra.Command {
 		Short: "List ADRs",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, idx, err := app.openStoreAndIndex()
+			ctx := cmd.Context()
+			st, err := app.openBackend(ctx)
 			if err != nil {
 				return err
 			}
-			defer idx.Close()
+			defer st.Close()
 
-			adrs, err := idx.AllADRs()
+			includeInactive := strings.EqualFold(status, "all") || (status != "" && !model.IsActiveADRStatus(strings.ToLower(status)))
+			adrs, err := st.AllADRs(ctx, backend.ADRListOptions{
+				IncludeInactive: includeInactive,
+				IncludeGlobal:   true,
+			})
 			if err != nil {
 				return err
 			}
 
 			var filtered []*model.ADR
 			for _, a := range adrs {
-				if status != "" && !strings.EqualFold(status, "all") && !strings.EqualFold(a.Status, status) {
-					continue
+				if status != "" && !strings.EqualFold(status, "all") {
+					if model.IsActiveADRStatus(strings.ToLower(status)) {
+						if !model.IsActiveADRStatus(a.Status) {
+							continue
+						}
+					} else if !strings.EqualFold(a.Status, status) {
+						continue
+					}
 				}
 				if tag != "" && !containsFold(a.Tags, tag) {
 					continue
@@ -186,7 +209,7 @@ func newADRListCmd(app *App) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&status, "status", "all", "Filter by status (accepted|proposed|superseded|deprecated|rejected|all)")
+	cmd.Flags().StringVar(&status, "status", "all", "Filter by status (accepted|active|proposed|superseded|deprecated|rejected|all)")
 	cmd.Flags().StringVar(&tag, "tag", "", "Filter by tag")
 	return cmd
 }
@@ -197,13 +220,14 @@ func newADRShowCmd(app *App) *cobra.Command {
 		Short: "Show the full ADR including Context, Decision, Alternatives & Consequences",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, idx, err := app.openStoreAndIndex()
+			ctx := cmd.Context()
+			st, err := app.openBackend(ctx)
 			if err != nil {
 				return err
 			}
-			defer idx.Close()
+			defer st.Close()
 
-			adr, err := findADROrSuggest(idx, args[0])
+			adr, err := findADROrSuggest(ctx, st, args[0])
 			if err != nil {
 				return err
 			}
@@ -219,35 +243,36 @@ func newADRShowCmd(app *App) *cobra.Command {
 func newADRAcceptCmd(app *App) *cobra.Command {
 	return &cobra.Command{
 		Use:   "accept <id>",
-		Short: "Ratify an ADR (sets status=accepted and decided_at)",
+		Short: "Ratify an ADR (sets status=accepted/active and decided_at)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			s, err := app.openStore()
+			ctx := cmd.Context()
+			st, err := app.openBackend(ctx)
 			if err != nil {
 				return err
 			}
+			defer st.Close()
 
 			var updated *model.ADR
-			err = s.WithWriteLock(func() error {
-				idx, err := index.OpenAndSync(s)
-				if err != nil {
-					return err
-				}
-				defer idx.Close()
-
-				adr, err := findADROrSuggest(idx, args[0])
+			err = st.WithTx(ctx, func(tx backend.Store) error {
+				adr, err := findADROrSuggest(ctx, tx, args[0])
 				if err != nil {
 					return err
 				}
 				nowStr := model.FormatTimeUTC(app.now())
-				adr.Status = model.ADRAccepted
+				if tx.BackendName() == model.BackendPostgres {
+					adr.Status = model.ADRActive
+				} else {
+					adr.Status = model.ADRAccepted
+				}
 				adr.DecidedAt = nowStr
 				adr.UpdatedAt = nowStr
-				if err := s.WriteADR(adr); err != nil {
+				saved, err := tx.SaveADR(ctx, adr)
+				if err != nil {
 					return err
 				}
-				updated = adr
-				return idx.Sync()
+				updated = saved
+				return nil
 			})
 			if err != nil {
 				return err
@@ -270,31 +295,28 @@ func newADRRejectCmd(app *App) *cobra.Command {
 		Short: "Reject a proposed ADR",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			s, err := app.openStore()
+			ctx := cmd.Context()
+			st, err := app.openBackend(ctx)
 			if err != nil {
 				return err
 			}
+			defer st.Close()
 
 			var updated *model.ADR
-			err = s.WithWriteLock(func() error {
-				idx, err := index.OpenAndSync(s)
-				if err != nil {
-					return err
-				}
-				defer idx.Close()
-
-				adr, err := findADROrSuggest(idx, args[0])
+			err = st.WithTx(ctx, func(tx backend.Store) error {
+				adr, err := findADROrSuggest(ctx, tx, args[0])
 				if err != nil {
 					return err
 				}
 				adr.Status = model.ADRRejected
 				adr.RejectReason = strings.TrimSpace(reason)
 				adr.UpdatedAt = model.FormatTimeUTC(app.now())
-				if err := s.WriteADR(adr); err != nil {
+				saved, err := tx.SaveADR(ctx, adr)
+				if err != nil {
 					return err
 				}
-				updated = adr
-				return idx.Sync()
+				updated = saved
+				return nil
 			})
 			if err != nil {
 				return err
@@ -324,24 +346,20 @@ func newADRSupersedeCmd(app *App) *cobra.Command {
 				return model.ErrValidation("--by <new-id> is required. Example: pb adr supersede %s --by ADR-0002", args[0])
 			}
 
-			s, err := app.openStore()
+			ctx := cmd.Context()
+			st, err := app.openBackend(ctx)
 			if err != nil {
 				return err
 			}
+			defer st.Close()
 
 			var oldADR, newADR *model.ADR
-			err = s.WithWriteLock(func() error {
-				idx, err := index.OpenAndSync(s)
+			err = st.WithTx(ctx, func(tx backend.Store) error {
+				oldADR, err = findADROrSuggest(ctx, tx, args[0])
 				if err != nil {
 					return err
 				}
-				defer idx.Close()
-
-				oldADR, err = findADROrSuggest(idx, args[0])
-				if err != nil {
-					return err
-				}
-				newADR, err = findADROrSuggest(idx, byID)
+				newADR, err = findADROrSuggest(ctx, tx, byID)
 				if err != nil {
 					return err
 				}
@@ -355,19 +373,23 @@ func newADRSupersedeCmd(app *App) *cobra.Command {
 				oldADR.UpdatedAt = nowStr
 
 				newADR.Supersedes = oldADR.ID
-				newADR.Status = model.ADRAccepted
+				if tx.BackendName() == model.BackendPostgres {
+					newADR.Status = model.ADRActive
+				} else {
+					newADR.Status = model.ADRAccepted
+				}
 				if newADR.DecidedAt == "" {
 					newADR.DecidedAt = nowStr
 				}
 				newADR.UpdatedAt = nowStr
 
-				if err := s.WriteADR(oldADR); err != nil {
+				if _, err := tx.SaveADR(ctx, oldADR); err != nil {
 					return err
 				}
-				if err := s.WriteADR(newADR); err != nil {
+				if _, err := tx.SaveADR(ctx, newADR); err != nil {
 					return err
 				}
-				return idx.Sync()
+				return nil
 			})
 			if err != nil {
 				return err
@@ -412,6 +434,9 @@ func newRuleSetCmd(app *App) *cobra.Command {
 		body        string
 		useStdin    bool
 		sourceIssue string
+		status      string
+		prNumber    int
+		global      bool
 	)
 
 	cmd := &cobra.Command{
@@ -432,26 +457,22 @@ func newRuleSetCmd(app *App) *cobra.Command {
 				body = strings.TrimSpace(string(raw))
 			}
 
-			s, err := app.openStore()
+			ctx := cmd.Context()
+			st, err := app.openBackend(ctx)
 			if err != nil {
 				return err
 			}
+			defer st.Close()
 
 			var saved *model.Rule
-			err = s.WithWriteLock(func() error {
-				idx, err := index.OpenAndSync(s)
-				if err != nil {
-					return err
-				}
-				defer idx.Close()
-
+			err = st.WithTx(ctx, func(tx backend.Store) error {
 				if sourceIssue != "" {
-					if _, err := findIssueOrSuggest(idx, sourceIssue); err != nil {
+					if _, err := findIssueOrSuggest(ctx, tx, sourceIssue); err != nil {
 						return err
 					}
 				}
 
-				existing, err := idx.GetRule(key)
+				existing, err := tx.GetRule(ctx, key)
 				if err != nil {
 					return err
 				}
@@ -462,9 +483,18 @@ func newRuleSetCmd(app *App) *cobra.Command {
 				}
 				if existing != nil {
 					*rule = *existing
-					rule.Status = model.RuleActive
+					if !cmd.Flags().Changed("status") {
+						rule.Status = model.RuleActive
+					}
 				}
 
+				if cmd.Flags().Changed("status") {
+					s := strings.TrimSpace(status)
+					if !model.ValidRuleStatus(s) {
+						return model.ErrValidation("invalid rule status %q", s)
+					}
+					rule.Status = s
+				}
 				if cmd.Flags().Changed("title") {
 					rule.Title = strings.TrimSpace(title)
 				} else if rule.Title == "" {
@@ -479,16 +509,23 @@ func newRuleSetCmd(app *App) *cobra.Command {
 				if cmd.Flags().Changed("source-issue") {
 					rule.SourceIssue = strings.TrimSpace(sourceIssue)
 				}
+				if cmd.Flags().Changed("pr-number") {
+					rule.PRNumber = prNumber
+				}
+				if cmd.Flags().Changed("global") {
+					rule.Global = global
+				}
 				if cmd.Flags().Changed("body") || useStdin {
 					rule.Body = strings.TrimSpace(body)
 				}
 				rule.UpdatedAt = model.FormatTimeUTC(app.now())
 
-				if err := s.WriteRule(rule); err != nil {
+				outRule, err := tx.SaveRule(ctx, rule)
+				if err != nil {
 					return err
 				}
-				saved = rule
-				return idx.Sync()
+				saved = outRule
+				return nil
 			})
 			if err != nil {
 				return err
@@ -508,6 +545,9 @@ func newRuleSetCmd(app *App) *cobra.Command {
 	cmd.Flags().StringVar(&body, "body", "", "Rule content")
 	cmd.Flags().BoolVar(&useStdin, "stdin", false, "Read rule body from stdin")
 	cmd.Flags().StringVar(&sourceIssue, "source-issue", "", "Originating issue ID")
+	cmd.Flags().StringVar(&status, "status", model.RuleActive, "Rule status (active|proposed|superseded|deprecated|rejected)")
+	cmd.Flags().IntVar(&prNumber, "pr-number", 0, "Associated pull request number (PR-staged governance)")
+	cmd.Flags().BoolVar(&global, "global", false, "Scope rule globally across all projects (postgres backend)")
 	return cmd
 }
 
@@ -522,13 +562,18 @@ func newRuleListCmd(app *App) *cobra.Command {
 		Short: "List scoped rules",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, idx, err := app.openStoreAndIndex()
+			ctx := cmd.Context()
+			st, err := app.openBackend(ctx)
 			if err != nil {
 				return err
 			}
-			defer idx.Close()
+			defer st.Close()
 
-			rules, err := idx.AllRules()
+			includeInactive := strings.EqualFold(status, "all") || (status != "" && !strings.EqualFold(status, model.RuleActive))
+			rules, err := st.AllRules(ctx, backend.RuleListOptions{
+				IncludeInactive: includeInactive,
+				IncludeGlobal:   true,
+			})
 			if err != nil {
 				return err
 			}
@@ -572,7 +617,7 @@ func newRuleListCmd(app *App) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&status, "status", model.RuleActive, "Filter by status (active|superseded|deprecated|all)")
+	cmd.Flags().StringVar(&status, "status", model.RuleActive, "Filter by status (active|proposed|superseded|deprecated|rejected|all)")
 	cmd.Flags().StringVar(&tag, "tag", "", "Filter by tag")
 	return cmd
 }
@@ -583,13 +628,14 @@ func newRuleGetCmd(app *App) *cobra.Command {
 		Short: "Show a rule by key",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, idx, err := app.openStoreAndIndex()
+			ctx := cmd.Context()
+			st, err := app.openBackend(ctx)
 			if err != nil {
 				return err
 			}
-			defer idx.Close()
+			defer st.Close()
 
-			r, err := findRuleOrSuggest(idx, args[0])
+			r, err := findRuleOrSuggest(ctx, st, args[0])
 			if err != nil {
 				return err
 			}
@@ -614,28 +660,24 @@ func newRuleSupersedeCmd(app *App) *cobra.Command {
 				return model.ErrValidation("--by <new-key-or-adr-id> is required")
 			}
 
-			s, err := app.openStore()
+			ctx := cmd.Context()
+			st, err := app.openBackend(ctx)
 			if err != nil {
 				return err
 			}
+			defer st.Close()
 
 			var updated *model.Rule
 			var resolvedBy string
-			err = s.WithWriteLock(func() error {
-				idx, err := index.OpenAndSync(s)
-				if err != nil {
-					return err
-				}
-				defer idx.Close()
-
-				oldRule, err := findRuleOrSuggest(idx, args[0])
+			err = st.WithTx(ctx, func(tx backend.Store) error {
+				oldRule, err := findRuleOrSuggest(ctx, tx, args[0])
 				if err != nil {
 					return err
 				}
 
 				target := strings.TrimSpace(byTarget)
 				if model.IsADRID(target) {
-					adr, err := findADROrSuggest(idx, target)
+					adr, err := findADROrSuggest(ctx, tx, target)
 					if err != nil {
 						return err
 					}
@@ -644,7 +686,7 @@ func newRuleSupersedeCmd(app *App) *cobra.Command {
 					if target == oldRule.Key {
 						return model.ErrValidation("cannot supersede rule %q by itself", oldRule.Key)
 					}
-					newRule, err := findRuleOrSuggest(idx, target)
+					newRule, err := findRuleOrSuggest(ctx, tx, target)
 					if err != nil {
 						return err
 					}
@@ -654,11 +696,12 @@ func newRuleSupersedeCmd(app *App) *cobra.Command {
 				oldRule.Status = model.RuleSuperseded
 				oldRule.SupersededBy = resolvedBy
 				oldRule.UpdatedAt = model.FormatTimeUTC(app.now())
-				if err := s.WriteRule(oldRule); err != nil {
+				saved, err := tx.SaveRule(ctx, oldRule)
+				if err != nil {
 					return err
 				}
-				updated = oldRule
-				return idx.Sync()
+				updated = saved
+				return nil
 			})
 			if err != nil {
 				return err
@@ -682,26 +725,19 @@ func newRuleRmCmd(app *App) *cobra.Command {
 		Short: "Delete a rule",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			s, err := app.openStore()
+			ctx := cmd.Context()
+			st, err := app.openBackend(ctx)
 			if err != nil {
 				return err
 			}
+			defer st.Close()
 
 			key := strings.TrimSpace(args[0])
-			err = s.WithWriteLock(func() error {
-				idx, err := index.OpenAndSync(s)
-				if err != nil {
+			err = st.WithTx(ctx, func(tx backend.Store) error {
+				if _, err := findRuleOrSuggest(ctx, tx, key); err != nil {
 					return err
 				}
-				defer idx.Close()
-
-				if _, err := findRuleOrSuggest(idx, key); err != nil {
-					return err
-				}
-				if err := s.DeleteRule(key); err != nil {
-					return err
-				}
-				return idx.Sync()
+				return tx.DeleteRule(ctx, key)
 			})
 			if err != nil {
 				return err
@@ -728,22 +764,36 @@ func newContextCmd(app *App) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "context",
-		Short: "Retrieve scoped active ADRs (Decision-only) and Rules",
-		Args:  cobra.NoArgs,
+		Use:   "context [issue-key]",
+		Short: "Retrieve scoped active ADRs & Rules, or a full issue context bundle when <issue-key> is provided",
+		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, idx, err := app.openStoreAndIndex()
+			ctx := cmd.Context()
+			st, err := app.openBackend(ctx)
 			if err != nil {
 				return err
 			}
-			defer idx.Close()
+			defer st.Close()
+
+			// Single-call orchestration context bundle mode: `pb context <issue-key> [--json]`.
+			if len(args) == 1 {
+				bundle, err := st.GetIssueContext(ctx, args[0], backend.ContextBundleOptions{Full: full})
+				if err != nil {
+					return err
+				}
+				if app.JSON {
+					return render.WriteJSON(app.Out, bundle)
+				}
+				fmt.Fprint(app.Out, render.RenderIssueContextBundle(bundle, full, maxTokens))
+				return nil
+			}
 
 			var explicitADRs []string
 			allFiles := splitCommaFlags(files)
 			allTags := splitCommaFlags(tags)
 
 			if issueID != "" {
-				iss, err := findIssueOrSuggest(idx, issueID)
+				iss, err := findIssueOrSuggest(ctx, st, issueID)
 				if err != nil {
 					return err
 				}
@@ -752,22 +802,28 @@ func newContextCmd(app *App) *cobra.Command {
 				allTags = append(allTags, iss.Labels...)
 			}
 
-			adrs, err := idx.AllADRs()
+			adrs, err := st.AllADRs(ctx, backend.ADRListOptions{
+				IncludeInactive: includeInactive,
+				IncludeGlobal:   true,
+			})
 			if err != nil {
 				return err
 			}
-			rules, err := idx.AllRules()
+			rules, err := st.AllRules(ctx, backend.RuleListOptions{
+				IncludeInactive: includeInactive,
+				IncludeGlobal:   true,
+			})
 			if err != nil {
 				return err
 			}
 
 			var ftsADRs, ftsRules map[string]float64
 			if strings.TrimSpace(query) != "" {
-				ftsADRs, err = idx.SearchADRsFTS(query)
+				ftsADRs, err = st.SearchADRs(ctx, query)
 				if err != nil {
 					return err
 				}
-				ftsRules, err = idx.SearchRulesFTS(query)
+				ftsRules, err = st.SearchRules(ctx, query)
 				if err != nil {
 					return err
 				}
@@ -795,9 +851,9 @@ func newContextCmd(app *App) *cobra.Command {
 	cmd.Flags().StringVar(&issueID, "issue", "", "Hydrate context for an issue's ADRs, files, and labels")
 	cmd.Flags().StringSliceVar(&files, "file", nil, "Match against file path(s) (repeatable)")
 	cmd.Flags().StringSliceVar(&tags, "tag", nil, "Match against tag(s) (repeatable)")
-	cmd.Flags().StringVar(&query, "query", "", "FTS5 search query across ADRs and rules")
+	cmd.Flags().StringVar(&query, "query", "", "Full-text search query across ADRs and rules")
 	cmd.Flags().BoolVar(&includeInactive, "include-inactive", false, "Include proposed, deprecated, rejected, and superseded items")
 	cmd.Flags().BoolVar(&full, "full", false, "Emit full ADR rationale instead of Decision-only summaries")
-	cmd.Flags().IntVar(&maxTokens, "max-tokens", 1200, "Maximum token budget")
+	cmd.Flags().IntVar(&maxTokens, "max-tokens", 0, "Optional maximum token budget")
 	return cmd
 }

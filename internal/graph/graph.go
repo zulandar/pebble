@@ -128,7 +128,7 @@ func (g *Graph) OpenTransitiveBlockers(id string) []*model.Issue {
 		if b == nil {
 			continue
 		}
-		if b.Status != model.StatusClosed {
+		if !model.IsTerminalIssueStatus(b.Status) {
 			openBlockers = append(openBlockers, b)
 		}
 		for _, nextB := range b.BlockedBy {
@@ -231,7 +231,7 @@ func (g *Graph) UnblocksCount(id string) int {
 		if iss == nil {
 			continue
 		}
-		if iss.Status != model.StatusClosed {
+		if !model.IsTerminalIssueStatus(iss.Status) {
 			count++
 		}
 		for _, dep := range g.Blocks[currID] {

@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/zulandar/pebble/internal/backend"
 	"github.com/zulandar/pebble/internal/graph"
-	"github.com/zulandar/pebble/internal/index"
 	"github.com/zulandar/pebble/internal/model"
 	"github.com/zulandar/pebble/internal/render"
 	"github.com/zulandar/pebble/internal/store"
@@ -33,13 +33,14 @@ func newReadyCmd(app *App) *cobra.Command {
 		Short: "List transitively ready issues sorted by priority and impact",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, idx, err := app.openStoreAndIndex()
+			ctx := cmd.Context()
+			st, err := app.openBackend(ctx)
 			if err != nil {
 				return err
 			}
-			defer idx.Close()
+			defer st.Close()
 
-			issues, err := idx.AllIssues()
+			issues, err := st.AllIssues(ctx)
 			if err != nil {
 				return err
 			}
@@ -109,23 +110,24 @@ func newListCmd(app *App) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "list",
-		Short: "List or search issues using FTS5",
+		Short: "List or search issues using full-text search",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, idx, err := app.openStoreAndIndex()
+			ctx := cmd.Context()
+			st, err := app.openBackend(ctx)
 			if err != nil {
 				return err
 			}
-			defer idx.Close()
+			defer st.Close()
 
-			issues, err := idx.AllIssues()
+			issues, err := st.AllIssues(ctx)
 			if err != nil {
 				return err
 			}
 
 			var ftsScores map[string]float64
 			if strings.TrimSpace(query) != "" {
-				ftsScores, err = idx.SearchIssuesFTS(query)
+				ftsScores, err = st.SearchIssues(ctx, query)
 				if err != nil {
 					return err
 				}
@@ -195,11 +197,11 @@ func newListCmd(app *App) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&status, "status", "", "Filter by status (open|in_progress|closed|deferred)")
+	cmd.Flags().StringVar(&status, "status", "", "Filter by status")
 	cmd.Flags().StringVar(&issueType, "type", "", "Filter by type")
 	cmd.Flags().StringVar(&label, "label", "", "Filter by label")
 	cmd.Flags().StringVar(&parent, "parent", "", "Filter by parent issue ID")
-	cmd.Flags().StringVar(&query, "query", "", "Full-text search query (SQLite FTS5)")
+	cmd.Flags().StringVar(&query, "query", "", "Full-text search query (SQLite FTS5 or Postgres tsvector)")
 	cmd.Flags().IntVar(&limit, "limit", 25, "Maximum number of issues to return")
 	cmd.Flags().BoolVar(&full, "full", false, "Include full issue details")
 	return cmd
@@ -217,17 +219,18 @@ func newShowCmd(app *App) *cobra.Command {
 		Short: "Show full issue details with scoped ADR & rule context",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			s, idx, err := app.openStoreAndIndex()
+			ctx := cmd.Context()
+			st, err := app.openBackend(ctx)
 			if err != nil {
 				return err
 			}
-			defer idx.Close()
+			defer st.Close()
 
-			iss, err := findIssueOrSuggest(idx, args[0])
+			iss, err := findIssueOrSuggest(ctx, st, args[0])
 			if err != nil {
 				return err
 			}
-			allIssues, err := idx.AllIssues()
+			allIssues, err := st.AllIssues(ctx)
 			if err != nil {
 				return err
 			}
@@ -237,9 +240,9 @@ func newShowCmd(app *App) *cobra.Command {
 			if cmd.Flags().Changed("max-tokens") && maxTokens > 0 {
 				explicitMax = maxTokens
 			}
-			knowledgeBudget := resolveShowKnowledgeBudget(s.Config, explicitMax, fullContext)
+			knowledgeBudget := resolveShowKnowledgeBudget(st.Config(), explicitMax, fullContext)
 
-			payload, err := buildShowPayload(idx, g, iss, !noContext, fullContext, knowledgeBudget)
+			payload, err := buildShowPayload(ctx, st, g, iss, !noContext, fullContext, knowledgeBudget)
 			if err != nil {
 				return err
 			}
@@ -275,10 +278,12 @@ func newNextCmd(app *App) *cobra.Command {
 		Short: "Select (and optionally atomically claim) the #1 ready issue with scoped context",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			s, err := app.openStore()
+			ctx := cmd.Context()
+			st, err := app.openBackend(ctx)
 			if err != nil {
 				return err
 			}
+			defer st.Close()
 
 			var ttl time.Duration
 			if ttlStr != "" {
@@ -287,72 +292,55 @@ func newNextCmd(app *App) *cobra.Command {
 					return model.ErrValidation("invalid --ttl %q (expected Go duration like 2h or 30m)", ttlStr)
 				}
 			} else {
-				ttl = s.Config.LeaseTTL()
+				ttl = st.Config().LeaseTTL()
 			}
 
 			explicitMax := 0
 			if cmd.Flags().Changed("max-tokens") && maxTokens > 0 {
 				explicitMax = maxTokens
 			}
-			knowledgeBudget := resolveShowKnowledgeBudget(s.Config, explicitMax, fullContext)
+			knowledgeBudget := resolveShowKnowledgeBudget(st.Config(), explicitMax, fullContext)
 
-			var payload render.ShowPayload
-			run := func() error {
-				idx, err := index.OpenAndSync(s)
+			var selected *model.Issue
+			if claim {
+				selected, err = st.ClaimNextIssue(ctx, backend.ClaimOptions{
+					Owner: defaultOwner(owner),
+					Type:  issueType,
+					Label: label,
+					TTL:   ttl,
+					Now:   app.now(),
+				})
 				if err != nil {
 					return err
 				}
-				defer idx.Close()
-
-				issues, err := idx.AllIssues()
+			} else {
+				issues, err := st.AllIssues(ctx)
 				if err != nil {
 					return err
 				}
-				now := app.now()
 				g := graph.Build(issues)
-				candidates := g.ClaimableIssues(now, graph.ReadyFilter{
+				candidates := g.ClaimableIssues(app.now(), graph.ReadyFilter{
 					Type:  issueType,
 					Label: label,
 				})
 				if len(candidates) == 0 {
 					return model.ErrNotFound("no ready issues found matching filters. Run 'pb list' to inspect all issues.")
 				}
-
-				selected := candidates[0].Issue
-				if claim {
-					selected.Status = model.StatusInProgress
-					selected.Owner = defaultOwner(owner)
-					selected.LeaseUntil = model.FormatTimeUTC(now.Add(ttl))
-					selected.UpdatedAt = model.FormatTimeUTC(now)
-					if err := s.WriteIssue(selected); err != nil {
-						return err
-					}
-					if err := idx.Sync(); err != nil {
-						return err
-					}
-					// Refresh graph state.
-					issues, err = idx.AllIssues()
-					if err != nil {
-						return err
-					}
-					g = graph.Build(issues)
-					if refreshed := g.Issues[selected.ID]; refreshed != nil {
-						selected = refreshed
-					}
-				}
-
-				payload, err = buildShowPayload(idx, g, selected, true, fullContext, knowledgeBudget)
-				return err
+				selected = candidates[0].Issue
 			}
 
-			if claim {
-				if err := s.WithWriteLock(run); err != nil {
-					return err
-				}
-			} else {
-				if err := run(); err != nil {
-					return err
-				}
+			allIssues, err := st.AllIssues(ctx)
+			if err != nil {
+				return err
+			}
+			g := graph.Build(allIssues)
+			if refreshed := g.Issues[selected.ID]; refreshed != nil {
+				selected = refreshed
+			}
+
+			payload, err := buildShowPayload(ctx, st, g, selected, true, fullContext, knowledgeBudget)
+			if err != nil {
+				return err
 			}
 
 			if app.JSON {
@@ -377,6 +365,8 @@ func newNewCmd(app *App) *cobra.Command {
 	var (
 		issueType      string
 		priority       int
+		status         string
+		assignedRole   string
 		parent         string
 		blockedBy      []string
 		discoveredFrom string
@@ -398,20 +388,16 @@ func newNewCmd(app *App) *cobra.Command {
 				return model.ErrValidation("issue title cannot be empty")
 			}
 
-			s, err := app.openStore()
+			ctx := cmd.Context()
+			st, err := app.openBackend(ctx)
 			if err != nil {
 				return err
 			}
+			defer st.Close()
 
 			var created *model.Issue
-			err = s.WithWriteLock(func() error {
-				idx, err := index.OpenAndSync(s)
-				if err != nil {
-					return err
-				}
-				defer idx.Close()
-
-				allIssues, err := idx.AllIssues()
+			err = st.WithTx(ctx, func(tx backend.Store) error {
+				allIssues, err := tx.AllIssues(ctx)
 				if err != nil {
 					return err
 				}
@@ -421,20 +407,20 @@ func newNewCmd(app *App) *cobra.Command {
 				}
 
 				if parent != "" {
-					if _, err := findIssueOrSuggest(idx, parent); err != nil {
+					if _, err := findIssueOrSuggest(ctx, tx, parent); err != nil {
 						return err
 					}
 				}
 
 				blockers := model.DedupeStrings(splitCommaFlags(blockedBy))
 				for _, b := range blockers {
-					if _, err := findIssueOrSuggest(idx, b); err != nil {
+					if _, err := findIssueOrSuggest(ctx, tx, b); err != nil {
 						return err
 					}
 				}
 
 				if discoveredFrom != "" {
-					if _, err := findIssueOrSuggest(idx, discoveredFrom); err != nil {
+					if _, err := findIssueOrSuggest(ctx, tx, discoveredFrom); err != nil {
 						return err
 					}
 				}
@@ -442,23 +428,28 @@ func newNewCmd(app *App) *cobra.Command {
 				rawADRs := splitCommaFlags(adrs)
 				normADRs := make([]string, 0, len(rawADRs))
 				for _, a := range rawADRs {
-					adr, err := findADROrSuggest(idx, a)
+					adr, err := findADROrSuggest(ctx, tx, a)
 					if err != nil {
 						return err
 					}
 					normADRs = append(normADRs, adr.ID)
 				}
 
-				id, err := s.GenerateIssueID(existing, title, parent)
+				id, err := tx.GenerateIssueID(ctx, existing, title, parent)
 				if err != nil {
 					return err
+				}
+
+				issStatus := model.StatusOpen
+				if strings.TrimSpace(status) != "" {
+					issStatus = strings.TrimSpace(status)
 				}
 
 				nowStr := model.FormatTimeUTC(app.now())
 				created = &model.Issue{
 					ID:             id,
 					Title:          title,
-					Status:         model.StatusOpen,
+					Status:         issStatus,
 					Type:           issueType,
 					Priority:       priority,
 					Parent:         parent,
@@ -468,6 +459,7 @@ func newNewCmd(app *App) *cobra.Command {
 					Labels:         model.DedupeStrings(splitCommaFlags(labels)),
 					Files:          model.NormalizePaths(splitCommaFlags(files)),
 					Verify:         verifyCmds,
+					AssignedRole:   strings.TrimSpace(assignedRole),
 					CreatedAt:      nowStr,
 					UpdatedAt:      nowStr,
 					Body:           store.BuildIssueBody(desc, acceptance),
@@ -482,10 +474,12 @@ func newNewCmd(app *App) *cobra.Command {
 					return model.ErrValidation("cycle detected: %s", graph.FormatCycle(cycle))
 				}
 
-				if err := s.WriteIssue(created); err != nil {
+				saved, err := tx.CreateIssue(ctx, created)
+				if err != nil {
 					return err
 				}
-				return idx.Sync()
+				created = saved
+				return nil
 			})
 			if err != nil {
 				return err
@@ -501,6 +495,8 @@ func newNewCmd(app *App) *cobra.Command {
 
 	cmd.Flags().StringVar(&issueType, "type", model.TypeTask, "Issue type (task|bug|feature|epic|chore)")
 	cmd.Flags().IntVar(&priority, "priority", 2, "Priority (0=critical .. 4=backlog)")
+	cmd.Flags().StringVar(&status, "status", "", "Initial status (default open)")
+	cmd.Flags().StringVar(&assignedRole, "role", "", "Assigned orchestration role (e.g. svc-builder)")
 	cmd.Flags().StringVar(&parent, "parent", "", "Parent issue/epic ID")
 	cmd.Flags().StringSliceVar(&blockedBy, "blocked-by", nil, "Blocker issue IDs (repeatable)")
 	cmd.Flags().StringVar(&discoveredFrom, "discovered-from", "", "Source issue ID where this work was discovered")
@@ -515,26 +511,27 @@ func newNewCmd(app *App) *cobra.Command {
 
 func newUpdateCmd(app *App) *cobra.Command {
 	var (
-		title       string
-		status      string
-		priority    int
-		claim       bool
-		unclaim     bool
-		owner       string
-		ttlStr      string
-		force       bool
-		deferUntil  string
-		addLabels   []string
-		rmLabels    []string
-		addBlockers []string
-		rmBlockers  []string
-		addADRs     []string
-		rmADRs      []string
-		addFiles    []string
-		addVerify   []string
-		desc        string
-		acceptance  string
-		note        string
+		title        string
+		status       string
+		priority     int
+		assignedRole string
+		claim        bool
+		unclaim      bool
+		owner        string
+		ttlStr       string
+		force        bool
+		deferUntil   string
+		addLabels    []string
+		rmLabels     []string
+		addBlockers  []string
+		rmBlockers   []string
+		addADRs      []string
+		rmADRs       []string
+		addFiles     []string
+		addVerify    []string
+		desc         string
+		acceptance   string
+		note         string
 	)
 
 	cmd := &cobra.Command{
@@ -546,10 +543,12 @@ func newUpdateCmd(app *App) *cobra.Command {
 				return model.ErrValidation("cannot specify both --claim and --unclaim")
 			}
 
-			s, err := app.openStore()
+			ctx := cmd.Context()
+			st, err := app.openBackend(ctx)
 			if err != nil {
 				return err
 			}
+			defer st.Close()
 
 			var ttl time.Duration
 			if ttlStr != "" {
@@ -558,26 +557,19 @@ func newUpdateCmd(app *App) *cobra.Command {
 					return model.ErrValidation("invalid --ttl %q (expected Go duration like 2h or 30m)", ttlStr)
 				}
 			} else {
-				ttl = s.Config.LeaseTTL()
+				ttl = st.Config().LeaseTTL()
 			}
 
 			var updated *model.Issue
-			err = s.WithWriteLock(func() error {
-				idx, err := index.OpenAndSync(s)
+			err = st.WithTx(ctx, func(tx backend.Store) error {
+				iss, err := findIssueOrSuggest(ctx, tx, args[0])
 				if err != nil {
 					return err
 				}
-				defer idx.Close()
-
-				iss, err := findIssueOrSuggest(idx, args[0])
+				allIssues, err := tx.AllIssues(ctx)
 				if err != nil {
 					return err
 				}
-				allIssues, err := idx.AllIssues()
-				if err != nil {
-					return err
-				}
-				g := graph.Build(allIssues)
 				now := app.now()
 
 				if cmd.Flags().Changed("title") {
@@ -586,9 +578,12 @@ func newUpdateCmd(app *App) *cobra.Command {
 				if cmd.Flags().Changed("priority") {
 					iss.Priority = priority
 				}
+				if cmd.Flags().Changed("role") {
+					iss.AssignedRole = strings.TrimSpace(assignedRole)
+				}
 				if cmd.Flags().Changed("status") {
 					if !model.ValidIssueStatus(status) {
-						return model.ErrValidation("invalid status %q (must be open, in_progress, closed, or deferred)", status)
+						return model.ErrValidation("invalid status %q", status)
 					}
 					iss.Status = status
 				}
@@ -626,7 +621,7 @@ func newUpdateCmd(app *App) *cobra.Command {
 
 				if len(addADRs) > 0 {
 					for _, rawA := range splitCommaFlags(addADRs) {
-						adr, err := findADROrSuggest(idx, rawA)
+						adr, err := findADROrSuggest(ctx, tx, rawA)
 						if err != nil {
 							return err
 						}
@@ -647,7 +642,7 @@ func newUpdateCmd(app *App) *cobra.Command {
 
 				if len(addBlockers) > 0 {
 					for _, b := range splitCommaFlags(addBlockers) {
-						if _, err := findIssueOrSuggest(idx, b); err != nil {
+						if _, err := findIssueOrSuggest(ctx, tx, b); err != nil {
 							return err
 						}
 						iss.BlockedBy = model.DedupeStrings(append(iss.BlockedBy, b))
@@ -684,8 +679,8 @@ func newUpdateCmd(app *App) *cobra.Command {
 					if iss.Status == model.StatusInProgress && !iss.IsLeaseExpired(now) && iss.Owner != "" && iss.Owner != claimOwner && !force {
 						return model.ErrConflict("cannot claim %s: already claimed by %s until %s. Use --force to override or 'pb next --claim' for another issue.", iss.ID, iss.Owner, iss.LeaseUntil)
 					}
-					if iss.Status == model.StatusClosed && !force {
-						return model.ErrConflict("cannot claim %s: issue is already closed. Use --force to reopen and claim.", iss.ID)
+					if model.IsTerminalIssueStatus(iss.Status) && !force {
+						return model.ErrConflict("cannot claim %s: issue is already %s. Use --force to reopen and claim.", iss.ID, iss.Status)
 					}
 					iss.Status = model.StatusInProgress
 					iss.Owner = claimOwner
@@ -706,12 +701,12 @@ func newUpdateCmd(app *App) *cobra.Command {
 				if err := iss.Validate(); err != nil {
 					return err
 				}
-				_ = g // used above
-				if err := s.WriteIssue(iss); err != nil {
+				saved, err := tx.UpdateIssue(ctx, iss)
+				if err != nil {
 					return err
 				}
-				updated = iss
-				return idx.Sync()
+				updated = saved
+				return nil
 			})
 			if err != nil {
 				return err
@@ -726,8 +721,9 @@ func newUpdateCmd(app *App) *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&title, "title", "", "Update issue title")
-	cmd.Flags().StringVar(&status, "status", "", "Update issue status (open|in_progress|closed|deferred)")
+	cmd.Flags().StringVar(&status, "status", "", "Update issue status")
 	cmd.Flags().IntVar(&priority, "priority", -1, "Update priority (0..4)")
+	cmd.Flags().StringVar(&assignedRole, "role", "", "Update assigned orchestration role")
 	cmd.Flags().BoolVar(&claim, "claim", false, "Atomically claim the issue")
 	cmd.Flags().BoolVar(&unclaim, "unclaim", false, "Release claim and return to open")
 	cmd.Flags().StringVar(&owner, "owner", "", "Owner name")
@@ -761,22 +757,18 @@ func newCloseCmd(app *App) *cobra.Command {
 		Short: "Close one or more issues atomically with optional verification",
 		Args:  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			s, err := app.openStore()
+			ctx := cmd.Context()
+			st, err := app.openBackend(ctx)
 			if err != nil {
 				return err
 			}
+			defer st.Close()
 
 			var closedIssues []*model.Issue
 			var newlyUnblocked []graph.RankedIssue
 
-			err = s.WithWriteLock(func() error {
-				idx, err := index.OpenAndSync(s)
-				if err != nil {
-					return err
-				}
-				defer idx.Close()
-
-				allBefore, err := idx.AllIssues()
+			err = st.WithTx(ctx, func(tx backend.Store) error {
+				allBefore, err := tx.AllIssues(ctx)
 				if err != nil {
 					return err
 				}
@@ -790,7 +782,7 @@ func newCloseCmd(app *App) *cobra.Command {
 				targetIDs := model.DedupeStrings(args)
 				targets := make([]*model.Issue, 0, len(targetIDs))
 				for _, id := range targetIDs {
-					iss, err := findIssueOrSuggest(idx, id)
+					iss, err := findIssueOrSuggest(ctx, tx, id)
 					if err != nil {
 						return err
 					}
@@ -801,7 +793,7 @@ func newCloseCmd(app *App) *cobra.Command {
 				if runVerify {
 					for _, iss := range targets {
 						for _, vcmd := range iss.Verify {
-							if err := runShellCommand(s.Root, vcmd); err != nil {
+							if err := runShellCommand(tx.WorkRoot(), vcmd); err != nil {
 								return model.ErrVerify("verification failed for %s (%q): %v", iss.ID, vcmd, err)
 							}
 						}
@@ -810,7 +802,7 @@ func newCloseCmd(app *App) *cobra.Command {
 
 				resolvedCommit := strings.TrimSpace(commit)
 				if strings.EqualFold(resolvedCommit, "auto") {
-					sha, err := gitShortHead(s.Root)
+					sha, err := gitShortHead(tx.WorkRoot())
 					if err != nil {
 						return model.ErrValidation("failed to resolve --commit auto via git: %v", err)
 					}
@@ -829,18 +821,15 @@ func newCloseCmd(app *App) *cobra.Command {
 					if resolvedCommit != "" {
 						iss.VerifiedCommit = resolvedCommit
 					}
-					if err := s.WriteIssue(iss); err != nil {
+					saved, err := tx.UpdateIssue(ctx, iss)
+					if err != nil {
 						return err
 					}
-					closedIssues = append(closedIssues, iss)
-				}
-
-				if err := idx.Sync(); err != nil {
-					return err
+					closedIssues = append(closedIssues, saved)
 				}
 
 				if suggestNext {
-					allAfter, err := idx.AllIssues()
+					allAfter, err := tx.AllIssues(ctx)
 					if err != nil {
 						return err
 					}
