@@ -96,6 +96,7 @@ func NewRootCmd(app *App) *cobra.Command {
 		newADRCmd(app),
 		newRuleCmd(app),
 		newContextCmd(app),
+		newDBCmd(app),
 		newImportCmd(app),
 		newSkillCmd(app),
 		newVersionCmd(app),

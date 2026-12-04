@@ -1,7 +1,7 @@
 ---
 id: peb-22d6.1
 title: 'Wave 1: Pluggable Store Architecture & Config Resolution'
-status: open
+status: closed
 type: feature
 priority: 0
 parent: peb-22d6
@@ -19,8 +19,12 @@ files:
   - internal/cli/root.go
 verify:
   - go test -race ./...
+owner: agent-builder
 created_at: "2026-12-04T16:57:52Z"
-updated_at: "2026-12-04T16:57:52Z"
+updated_at: "2026-12-04T17:04:39Z"
+closed_at: "2026-12-04T17:04:39Z"
+close_reason: Pluggable Store interfaces, config/env resolution, ephemeral clone support, Unix socket pgx config, and Markdown backend wrapper verified with go test -race ./...
+verified_commit: 22d71cb
 ---
 
 ## Description

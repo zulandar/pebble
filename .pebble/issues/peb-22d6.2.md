@@ -1,7 +1,7 @@
 ---
 id: peb-22d6.2
 title: 'Wave 2: PostgreSQL Schema, Embedded Migrations & Full-Text Search'
-status: open
+status: in_progress
 type: feature
 priority: 0
 parent: peb-22d6
@@ -21,8 +21,10 @@ files:
   - internal/cli/db_cmds.go
 verify:
   - go test -race ./...
+owner: agent-builder
+lease_until: "2026-12-04T21:04:39Z"
 created_at: "2026-12-04T16:57:52Z"
-updated_at: "2026-12-04T16:57:52Z"
+updated_at: "2026-12-04T17:04:39Z"
 ---
 
 ## Description
