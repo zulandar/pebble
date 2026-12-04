@@ -78,6 +78,7 @@ type OrchestrationStore interface {
 	ListReviews(ctx context.Context, issueKey string, turnNumber int, headSHA string) ([]*model.IssueReview, error)
 	CheckReviewBarrier(ctx context.Context, issueKey, headSHA string, turnNumber int) (*model.ReviewBarrierResult, error)
 	SignoffIssue(ctx context.Context, req model.SignoffRequest) (*model.SignoffResult, error)
+	RecoverIssue(ctx context.Context, req model.RecoverIssueRequest) (*model.RecoverIssueResult, error)
 	GetIssueContext(ctx context.Context, issueKey string, opts ContextBundleOptions) (*model.IssueContextBundle, error)
 }
 

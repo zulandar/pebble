@@ -403,6 +403,10 @@ func (s *Store) SignoffIssue(_ context.Context, _ model.SignoffRequest) (*model.
 	return nil, backend.ErrUnsupportedOperation("issue signoff", model.BackendMarkdown)
 }
 
+func (s *Store) RecoverIssue(_ context.Context, _ model.RecoverIssueRequest) (*model.RecoverIssueResult, error) {
+	return nil, backend.ErrUnsupportedOperation("issue recover", model.BackendMarkdown)
+}
+
 // GetIssueContext builds a single-call context bundle for a local Markdown issue.
 func (s *Store) GetIssueContext(ctx context.Context, issueKey string, opts backend.ContextBundleOptions) (*model.IssueContextBundle, error) {
 	iss, err := s.GetIssue(ctx, issueKey)

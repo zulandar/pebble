@@ -97,8 +97,8 @@ func RenderIssueContextBundle(b *model.IssueContextBundle, full bool, maxTokens 
 		if t.Outcome != "" {
 			fmt.Fprintf(&sb, " outcome=%s", t.Outcome)
 		}
-		if t.HeadSHA != "" {
-			fmt.Fprintf(&sb, " sha=%s", t.HeadSHA)
+		if t.HeadSHA != nil && *t.HeadSHA != "" {
+			fmt.Fprintf(&sb, " sha=%s", *t.HeadSHA)
 		}
 		sb.WriteByte('\n')
 	}

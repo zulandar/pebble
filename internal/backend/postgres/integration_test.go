@@ -297,8 +297,8 @@ func TestPostgresIntegration_FiveTurnCapAndReviewBarrierAndSignoff(t *testing.T)
 		if err != nil {
 			t.Fatalf("CompleteTurn %d: %v", turn, err)
 		}
-		if turn < 5 && issAfter.Status != model.StatusChangesRequested {
-			t.Fatalf("turn %d failed should be changes_requested, got %q", turn, issAfter.Status)
+		if turn < 5 && issAfter.Status != model.StatusTriaged {
+			t.Fatalf("turn %d failed (no PR/prior reviews) should return to triaged, got %q", turn, issAfter.Status)
 		}
 		if turn == 5 && issAfter.Status != model.StatusNeedsHuman {
 			t.Fatalf("turn 5 failed must escalate to needs_human, got %q", issAfter.Status)
@@ -759,5 +759,306 @@ func TestPostgresIntegration_MarkdownImportIdempotent(t *testing.T) {
 	}
 	if claimed.ID != "imp-a1b2" {
 		t.Fatalf("expected unblocked imp-a1b2 to be claimed first, got %q", claimed.ID)
+	}
+}
+
+func TestPostgresIntegration_HardeningChecks(t *testing.T) {
+	pool := openIntegrationPool(t)
+	ctx := context.Background()
+
+	if _, err := postgres.SetupRolesPool(ctx, pool); err != nil {
+		t.Fatalf("SetupRolesPool: %v", err)
+	}
+
+	// 1. Assert every SECURITY DEFINER function in public explicitly locks search_path=pg_catalog, public.
+	rows, err := pool.Query(ctx, `
+		SELECT p.proname, p.proconfig
+		FROM pg_catalog.pg_proc p
+		JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+		WHERE n.nspname = 'public' AND p.prosecdef = true
+	`)
+	if err != nil {
+		t.Fatalf("query pg_proc: %v", err)
+	}
+	secDefCount := 0
+	for rows.Next() {
+		var name string
+		var config []string
+		if err := rows.Scan(&name, &config); err != nil {
+			rows.Close()
+			t.Fatalf("scan pg_proc: %v", err)
+		}
+		secDefCount++
+		hasLockedPath := false
+		for _, c := range config {
+			if c == "search_path=pg_catalog, public" {
+				hasLockedPath = true
+				break
+			}
+		}
+		if !hasLockedPath {
+			rows.Close()
+			t.Fatalf("SECURITY DEFINER function %q missing locked search_path=pg_catalog, public (proconfig=%v)", name, config)
+		}
+	}
+	rows.Close()
+	if secDefCount == 0 {
+		t.Fatalf("expected at least 1 SECURITY DEFINER function (pebble_apply_review_barrier)")
+	}
+
+	// 2. Stale-SHA review race guard: a late Turn 1 review arriving after Turn 2 pushed a new
+	//    active_head_sha MUST NOT clobber Turn 2's status, and barrier reports is_active_sha accurately.
+	slug := uniqueProjectSlug(t, "harden")
+	cleanupProject(t, pool, slug)
+	st := postgres.NewFromPool(pool, model.DefaultConfig("hrd", "docs/adr"), t.TempDir(), slug)
+	if _, err := st.EnsureProject(ctx, slug, "", "main", []string{"svc-security", "svc-qa"}); err != nil {
+		t.Fatalf("EnsureProject: %v", err)
+	}
+
+	// Verify empty-queue ClaimNextIssue returns ErrNotFound (which `pb issue claim --json` maps to exit 0 + {claimed:false, issue:null}).
+	if _, err := st.ClaimNextIssue(ctx, backend.ClaimOptions{Role: "svc-builder"}); !model.IsNotFound(err) {
+		t.Fatalf("expected IsNotFound on empty queue, got %v", err)
+	}
+
+	if _, err := st.CreateIssue(ctx, &model.Issue{
+		ID:       "HRD-STALE",
+		Title:    "Stale SHA race test",
+		Status:   model.StatusTriaged,
+		Type:     model.TypeTask,
+		Priority: 1,
+	}); err != nil {
+		t.Fatalf("CreateIssue HRD-STALE: %v", err)
+	}
+
+	// Turn 1 pushes sha-turn1; svc-security requests changes (leaving svc-qa pending on Turn 1).
+	if _, _, err := st.StartTurn(ctx, model.StartTurnRequest{IssueKey: "HRD-STALE", CLIRunner: model.RunnerClaude}); err != nil {
+		t.Fatalf("turn 1 start: %v", err)
+	}
+	if _, _, err := st.CompleteTurn(ctx, model.CompleteTurnRequest{IssueKey: "HRD-STALE", HeadSHA: "sha-turn1", Outcome: model.OutcomeInReview}); err != nil {
+		t.Fatalf("turn 1 complete: %v", err)
+	}
+	if _, err := st.SubmitReview(ctx, model.SubmitReviewRequest{
+		IssueKey:     "HRD-STALE",
+		TurnNumber:   1,
+		HeadSHA:      "sha-turn1",
+		ReviewerRole: "svc-security",
+		Verdict:      model.VerdictChangesRequested,
+	}); err != nil {
+		t.Fatalf("turn 1 security review: %v", err)
+	}
+
+	// Turn 2 starts and pushes sha-turn2 -> active_head_sha is now sha-turn2, status = in_review.
+	if _, _, err := st.StartTurn(ctx, model.StartTurnRequest{IssueKey: "HRD-STALE", CLIRunner: model.RunnerClaude}); err != nil {
+		t.Fatalf("turn 2 start: %v", err)
+	}
+	if _, _, err := st.CompleteTurn(ctx, model.CompleteTurnRequest{IssueKey: "HRD-STALE", HeadSHA: "sha-turn2", Outcome: model.OutcomeInReview}); err != nil {
+		t.Fatalf("turn 2 complete: %v", err)
+	}
+
+	// Late Turn 1 svc-qa review arrives for sha-turn1 -> MUST NOT clobber Turn 2's in_review status!
+	if _, err := st.SubmitReview(ctx, model.SubmitReviewRequest{
+		IssueKey:     "HRD-STALE",
+		TurnNumber:   1,
+		HeadSHA:      "sha-turn1",
+		ReviewerRole: "svc-qa",
+		Verdict:      model.VerdictChangesRequested,
+	}); err != nil {
+		t.Fatalf("late turn 1 qa review: %v", err)
+	}
+
+	issAfterLate, err := st.GetIssue(ctx, "HRD-STALE")
+	if err != nil {
+		t.Fatalf("GetIssue HRD-STALE: %v", err)
+	}
+	if issAfterLate.Status != model.StatusInReview || issAfterLate.ActiveHeadSHA != "sha-turn2" {
+		t.Fatalf("stale Turn 1 review clobbered Turn 2 state! status=%q active_head_sha=%q", issAfterLate.Status, issAfterLate.ActiveHeadSHA)
+	}
+
+	staleBar, err := st.CheckReviewBarrier(ctx, "HRD-STALE", "sha-turn1", 1)
+	if err != nil {
+		t.Fatalf("CheckReviewBarrier stale: %v", err)
+	}
+	if staleBar.IsActiveSHA {
+		t.Fatalf("expected is_active_sha=false for stale sha-turn1, got %+v", staleBar)
+	}
+	activeBar, err := st.CheckReviewBarrier(ctx, "HRD-STALE", "sha-turn2", 2)
+	if err != nil {
+		t.Fatalf("CheckReviewBarrier active: %v", err)
+	}
+	if !activeBar.IsActiveSHA || activeBar.Complete {
+		t.Fatalf("expected is_active_sha=true and complete=false for sha-turn2, got %+v", activeBar)
+	}
+
+	// 3. Crash recovery paths (pre-turn orphaned claim, mid-turn svc-builder timed_out without head_sha,
+	//    mid-turn svc-scrum RecoverIssue closing builder's crashed turn, and Turn 5 -> needs_human).
+	if _, err := st.CreateIssue(ctx, &model.Issue{
+		ID:           "HRD-REC",
+		Title:        "Crash recovery integration",
+		Status:       model.StatusTriaged,
+		Type:         model.TypeTask,
+		Priority:     0,
+		AssignedRole: "svc-builder",
+	}); err != nil {
+		t.Fatalf("CreateIssue HRD-REC: %v", err)
+	}
+
+	// 3a. Pre-turn orphaned claim: claim -> recover -> triaged, turn_count=0!
+	claimed, err := st.ClaimNextIssue(ctx, backend.ClaimOptions{Role: "svc-builder", Owner: "svc-builder"})
+	if err != nil || claimed.ID != "HRD-REC" {
+		t.Fatalf("ClaimNextIssue HRD-REC: %+v err=%v", claimed, err)
+	}
+	recPre, err := st.RecoverIssue(ctx, model.RecoverIssueRequest{
+		IssueKey: "HRD-REC",
+		Reason:   "unit killed before turn start",
+	})
+	if err != nil {
+		t.Fatalf("RecoverIssue pre-turn: %v", err)
+	}
+	if recPre.Mode != "pre_turn" || recPre.NewStatus != model.StatusTriaged || recPre.Issue.TurnCount != 0 || recPre.RecoveredTurn != nil {
+		t.Fatalf("unexpected pre-turn recovery: %+v", recPre)
+	}
+
+	// 3b. Mid-turn timed_out via CompleteTurn without head_sha (stores NULL in SQL and returns to triaged).
+	// Also verifies reviewable outcome without head_sha is rejected.
+	if _, err := st.ClaimNextIssue(ctx, backend.ClaimOptions{Role: "svc-builder", Owner: "svc-builder"}); err != nil {
+		t.Fatalf("re-claim HRD-REC: %v", err)
+	}
+	if _, _, err := st.StartTurn(ctx, model.StartTurnRequest{IssueKey: "HRD-REC", AgentRole: "svc-builder", LinuxUser: "svc-builder", CLIRunner: model.RunnerGemini}); err != nil {
+		t.Fatalf("turn 1 start: %v", err)
+	}
+	if _, _, err := st.CompleteTurn(ctx, model.CompleteTurnRequest{IssueKey: "HRD-REC", Outcome: model.OutcomeCompleted}); err == nil {
+		t.Fatalf("expected CompleteTurn with outcome=completed and empty head_sha to fail")
+	}
+	t1Done, issT1, err := st.CompleteTurn(ctx, model.CompleteTurnRequest{
+		IssueKey: "HRD-REC",
+		Outcome:  model.OutcomeTimedOut,
+		LogPath:  "/var/log/pb/t1.log",
+	})
+	if err != nil {
+		t.Fatalf("CompleteTurn timed_out without head_sha: %v", err)
+	}
+	if t1Done.HeadSHA != nil || issT1.Status != model.StatusTriaged || issT1.TurnCount != 1 {
+		t.Fatalf("expected head_sha=nil, status=triaged, turn_count=1; got turn=%+v iss=%+v", t1Done, issT1)
+	}
+
+	// 3c. Mid-turn external SIGKILL recovery under RLS role `svc-scrum` closing `svc-builder`'s open turn!
+	withRoleTx := func(role string, fn func(tx pgx.Tx) error) error {
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if _, err := tx.Exec(ctx, fmt.Sprintf(`SET LOCAL ROLE %q`, role)); err != nil {
+			return err
+		}
+		if err := fn(tx); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
+	}
+
+	// Builder claims and starts Turn 2 (leaving it open/unfinished as if SIGKILLed).
+	if err := withRoleTx("svc-builder", func(tx pgx.Tx) error {
+		var dbID int64
+		if err := tx.QueryRow(ctx, `UPDATE issues SET status = 'in_progress', turn_count = 2 WHERE issue_key = 'HRD-REC' RETURNING id`).Scan(&dbID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO issue_turns (issue_id, turn_number, agent_role, cli_runner, effort_level) VALUES ($1, 2, 'svc-builder', 'claude', 'high')`, dbID)
+		return err
+	}); err != nil {
+		t.Fatalf("svc-builder start turn 2 under RLS: %v", err)
+	}
+
+	// svc-scrum closes builder's crashed turn (completed_at IS NULL) and resets issue to triaged under RLS!
+	if err := withRoleTx("svc-scrum", func(tx pgx.Tx) error {
+		var dbID int64
+		if err := tx.QueryRow(ctx, `SELECT id FROM issues WHERE issue_key = 'HRD-REC'`).Scan(&dbID); err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `UPDATE issue_turns SET completed_at = NOW(), outcome = 'aborted', log_path = '/var/log/pb/oom.log' WHERE issue_id = $1 AND completed_at IS NULL`, dbID)
+		if err != nil {
+			return fmt.Errorf("scrum close crashed turn: %w", err)
+		}
+		if tag.RowsAffected() != 1 {
+			return fmt.Errorf("expected 1 crashed turn closed by svc-scrum, got %d", tag.RowsAffected())
+		}
+		_, err = tx.Exec(ctx, `UPDATE issues SET status = 'triaged', updated_at = NOW() WHERE id = $1`, dbID)
+		return err
+	}); err != nil {
+		t.Fatalf("svc-scrum mid-turn RLS recovery failed: %v", err)
+	}
+
+	// Verify svc-builder can also transition its own crashed Turn 3 back to triaged under RLS!
+	if err := withRoleTx("svc-builder", func(tx pgx.Tx) error {
+		var dbID int64
+		if err := tx.QueryRow(ctx, `UPDATE issues SET status = 'in_progress', turn_count = 3 WHERE issue_key = 'HRD-REC' RETURNING id`).Scan(&dbID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO issue_turns (issue_id, turn_number, agent_role, cli_runner, effort_level) VALUES ($1, 3, 'svc-builder', 'codex', 'medium')`, dbID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE issue_turns SET completed_at = NOW(), outcome = 'timed_out', head_sha = NULL WHERE issue_id = $1 AND turn_number = 3`, dbID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `UPDATE issues SET status = 'triaged', updated_at = NOW() WHERE id = $1`, dbID)
+		return err
+	}); err != nil {
+		t.Fatalf("svc-builder timed_out recovery under RLS failed: %v", err)
+	}
+
+	// Advance HRD-REC to Turn 5 and verify mid-turn RecoverIssue escalates to needs_human!
+	for turn := 4; turn <= 5; turn++ {
+		if _, _, err := st.StartTurn(ctx, model.StartTurnRequest{IssueKey: "HRD-REC", CLIRunner: model.RunnerCodex}); err != nil {
+			t.Fatalf("turn %d start: %v", turn, err)
+		}
+		if turn < 5 {
+			if _, _, err := st.CompleteTurn(ctx, model.CompleteTurnRequest{IssueKey: "HRD-REC", Outcome: model.OutcomeAborted}); err != nil {
+				t.Fatalf("turn %d abort: %v", turn, err)
+			}
+		}
+	}
+	recTurn5, err := st.RecoverIssue(ctx, model.RecoverIssueRequest{
+		IssueKey: "HRD-REC",
+		Reason:   "Turn 5 OOMKilled",
+		Outcome:  model.OutcomeTimedOut,
+	})
+	if err != nil {
+		t.Fatalf("RecoverIssue turn 5: %v", err)
+	}
+	if recTurn5.Mode != "mid_turn" || recTurn5.NewStatus != model.StatusNeedsHuman || recTurn5.Issue.TurnCount != 5 {
+		t.Fatalf("expected Turn 5 recovery to escalate to needs_human, got %+v", recTurn5)
+	}
+
+	// 4. Verify read-only `svc-orch` role: SELECT succeeds across all 7 tables, while INSERT/UPDATE/DELETE fail.
+	tables := []string{"projects", "issues", "issue_dependencies", "issue_turns", "issue_reviews", "rules", "adrs"}
+	if err := withRoleTx("svc-orch", func(tx pgx.Tx) error {
+		for _, tbl := range tables {
+			var cnt int
+			if err := tx.QueryRow(ctx, "SELECT COUNT(*) FROM "+tbl).Scan(&cnt); err != nil {
+				return fmt.Errorf("svc-orch SELECT on %s failed: %w", tbl, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("svc-orch read visibility failed: %v", err)
+	}
+
+	if err := withRoleTx("svc-orch", func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `INSERT INTO projects (slug) VALUES ('illegal-orch-proj')`)
+		return err
+	}); err == nil {
+		t.Fatalf("svc-orch MUST be blocked from INSERT")
+	}
+	if err := withRoleTx("svc-orch", func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE issues SET status = 'signed_off' WHERE issue_key = 'HRD-REC'`)
+		return err
+	}); err == nil {
+		t.Fatalf("svc-orch MUST be blocked from UPDATE")
+	}
+	if err := withRoleTx("svc-orch", func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `DELETE FROM issues WHERE issue_key = 'HRD-REC'`)
+		return err
+	}); err == nil {
+		t.Fatalf("svc-orch MUST be blocked from DELETE")
 	}
 }

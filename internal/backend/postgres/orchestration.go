@@ -335,27 +335,50 @@ func (s *Store) CompleteTurn(ctx context.Context, req model.CompleteTurnRequest)
 			return model.ErrValidation("issue %s has no active turn to complete", iss.ID)
 		}
 
+		headSHA := strings.TrimSpace(req.HeadSHA)
 		outcome := strings.TrimSpace(req.Outcome)
 		if outcome == "" {
-			outcome = model.StatusInReview
+			outcome = model.OutcomeInReview
 		}
 
-		var targetStatus string
+		var (
+			targetStatus      string
+			requireHeadSHA    bool
+			updateActiveSHA   bool
+			clearLeaseOnIssue bool
+		)
 		switch strings.ToLower(outcome) {
-		case "in_review", "success", "succeeded", "completed":
+		case model.OutcomeInReview, model.OutcomeCompleted, "success", "succeeded":
 			targetStatus = model.StatusInReview
-		case "needs_human":
+			requireHeadSHA = true
+			updateActiveSHA = true
+		case model.OutcomeNeedsHuman:
 			targetStatus = model.StatusNeedsHuman
-		case "blocked":
+			clearLeaseOnIssue = true
+		case model.OutcomeBlocked:
 			targetStatus = model.StatusBlocked
-		case "failed", "error", "exhausted", "changes_requested":
-			if turnNum >= iss.MaxTurns {
+			clearLeaseOnIssue = true
+		case model.OutcomeFailed, model.OutcomeAborted, model.OutcomeTimedOut, "error", "exhausted", "changes_requested":
+			clearLeaseOnIssue = true
+			if iss.TurnCount >= iss.MaxTurns || turnNum >= iss.MaxTurns {
 				targetStatus = model.StatusNeedsHuman
 			} else {
-				targetStatus = model.StatusChangesRequested
+				hasPriorFeedback, err := pgTx.hasPriorReviewFeedback(ctx, dbID, iss)
+				if err != nil {
+					return err
+				}
+				if hasPriorFeedback {
+					targetStatus = model.StatusChangesRequested
+				} else {
+					targetStatus = model.StatusTriaged
+				}
 			}
 		default:
-			return model.ErrValidation("invalid turn outcome %q (expected in_review, failed, blocked, or needs_human)", outcome)
+			return model.ErrValidation("invalid turn outcome %q (expected in_review, completed, failed, aborted, timed_out, blocked, or needs_human)", outcome)
+		}
+
+		if requireHeadSHA && headSHA == "" {
+			return model.ErrValidation("--head-sha is required for reviewable/completed turn outcome %q", outcome)
 		}
 
 		var decisionBytes []byte
@@ -363,9 +386,10 @@ func (s *Store) CompleteTurn(ctx context.Context, req model.CompleteTurnRequest)
 			decisionBytes = []byte(req.DecisionPayload)
 		}
 
+		// Store NULL for head_sha when omitted on failed/aborted/timed_out turns.
 		turn, err := scanTurnRow(pgTx.exec.QueryRow(ctx, `
 			UPDATE issue_turns
-			SET head_sha = CASE WHEN $3 <> '' THEN $3 ELSE head_sha END,
+			SET head_sha = NULLIF($3, ''),
 			    outcome = $4,
 			    cost_usd = CASE WHEN $5 > 0 THEN $5 ELSE cost_usd END,
 			    session_id = CASE WHEN $6 <> '' THEN $6 ELSE session_id END,
@@ -377,7 +401,7 @@ func (s *Store) CompleteTurn(ctx context.Context, req model.CompleteTurnRequest)
 			          model_id, effort_level, decision_payload, session_id, log_path,
 			          cost_usd::double precision, base_sha, head_sha, outcome, started_at, completed_at
 		`,
-			dbID, turnNum, strings.TrimSpace(req.HeadSHA), outcome, req.CostUSD,
+			dbID, turnNum, headSHA, outcome, req.CostUSD,
 			strings.TrimSpace(req.SessionID), strings.TrimSpace(req.LogPath), decisionBytes,
 			iss.ID,
 		))
@@ -394,16 +418,31 @@ func (s *Store) CompleteTurn(ctx context.Context, req model.CompleteTurnRequest)
 			prNum = &n
 		}
 
+		activeSHAArg := ""
+		if updateActiveSHA {
+			activeSHAArg = headSHA
+		}
+
+		if clearLeaseOnIssue {
+			iss.Owner = ""
+			iss.LeaseUntil = ""
+		}
+		fmBytes, err := marshalIssueFrontmatter(iss)
+		if err != nil {
+			return err
+		}
+
 		updatedIss, _, err := scanIssueRow(pgTx.exec.QueryRow(ctx, `
 			UPDATE issues
 			SET status = $2,
 			    active_head_sha = CASE WHEN $3 <> '' THEN $3 ELSE active_head_sha END,
 			    forgejo_pr_number = COALESCE($4, forgejo_pr_number),
 			    pr_branch = CASE WHEN $5 <> '' THEN $5 ELSE pr_branch END,
+			    frontmatter = $6,
 			    updated_at = NOW()
 			WHERE id = $1
 			RETURNING `+selectIssueCols,
-			dbID, targetStatus, strings.TrimSpace(req.HeadSHA), prNum, strings.TrimSpace(req.PRBranch),
+			dbID, targetStatus, activeSHAArg, prNum, strings.TrimSpace(req.PRBranch), fmBytes,
 		))
 		if err != nil {
 			return mapPGError("update issue after turn complete", err)
@@ -653,6 +692,8 @@ func (s *Store) CheckReviewBarrier(ctx context.Context, issueKey, headSHA string
 		IssueKey:           iss.ID,
 		TurnNumber:         turnNum,
 		HeadSHA:            sha,
+		ActiveHeadSHA:      iss.ActiveHeadSHA,
+		IsActiveSHA:        iss.ActiveHeadSHA != "" && sha == iss.ActiveHeadSHA,
 		RequiredReviewers:  required,
 		SubmittedReviewers: submitted,
 		MissingReviewers:   missing,
@@ -787,6 +828,170 @@ func (s *Store) SignoffIssue(ctx context.Context, req model.SignoffRequest) (*mo
 	return result, nil
 }
 
+func (s *Store) hasPriorReviewFeedback(ctx context.Context, issueDBID int64, iss *model.Issue) (bool, error) {
+	if iss.ForgejoPRNumber > 0 {
+		return true, nil
+	}
+	var exists bool
+	if err := s.exec.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM issue_reviews WHERE issue_id = $1)`, issueDBID).Scan(&exists); err != nil {
+		return false, mapPGError("check prior review feedback", err)
+	}
+	return exists, nil
+}
+
+// RecoverIssue atomically recovers an orphaned pre-turn claim or a mid-turn crashed/OOM'd issue
+// that is stuck in `in_progress`. Designed to be invoked by `svc-scrum` reconcilers.
+func (s *Store) RecoverIssue(ctx context.Context, req model.RecoverIssueRequest) (*model.RecoverIssueResult, error) {
+	if strings.TrimSpace(req.IssueKey) == "" {
+		return nil, model.ErrValidation("issue key is required")
+	}
+	reason := strings.TrimSpace(req.Reason)
+	if reason == "" {
+		return nil, model.ErrValidation("--reason is required when recovering an issue")
+	}
+	outcome := strings.TrimSpace(req.Outcome)
+	if outcome == "" {
+		outcome = model.OutcomeAborted
+	}
+	switch strings.ToLower(outcome) {
+	case model.OutcomeAborted, model.OutcomeTimedOut, model.OutcomeFailed:
+		outcome = strings.ToLower(outcome)
+	default:
+		return nil, model.ErrValidation("invalid --outcome %q (must be aborted, timed_out, or failed)", outcome)
+	}
+
+	var result *model.RecoverIssueResult
+	err := s.WithTx(ctx, func(tx backend.Store) error {
+		pgTx := tx.(*Store)
+		projID, err := pgTx.resolveProjectID(ctx)
+		if err != nil {
+			return err
+		}
+
+		iss, dbID, err := scanIssueRow(pgTx.exec.QueryRow(ctx,
+			`SELECT `+selectIssueCols+` FROM issues WHERE project_id = $1 AND issue_key = $2 FOR UPDATE`,
+			projID, req.IssueKey,
+		))
+		if errors.Is(err, pgx.ErrNoRows) {
+			return model.ErrNotFound("issue %q not found", req.IssueKey)
+		}
+		if err != nil {
+			return mapPGError("lock issue for recover", err)
+		}
+
+		if iss.Status != model.StatusInProgress {
+			return model.ErrConflict("cannot recover %s: status is %q (must be 'in_progress')", iss.ID, iss.Status)
+		}
+
+		hasFeedback, err := pgTx.hasPriorReviewFeedback(ctx, dbID, iss)
+		if err != nil {
+			return err
+		}
+
+		// Inspect whether an unfinished turn (completed_at IS NULL) exists.
+		var openTurnID int64
+		var openTurnNum int
+		err = pgTx.exec.QueryRow(ctx, `
+			SELECT id, turn_number
+			FROM issue_turns
+			WHERE issue_id = $1 AND completed_at IS NULL
+			ORDER BY turn_number DESC
+			LIMIT 1
+			FOR UPDATE
+		`, dbID).Scan(&openTurnID, &openTurnNum)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return mapPGError("inspect open turn for recover", err)
+		}
+
+		var (
+			recoveredTurn *model.IssueTurn
+			mode          string
+			targetStatus  string
+		)
+
+		if openTurnID > 0 {
+			// Mid-turn crash/SIGKILL: close the open turn (head_sha remains NULL) and keep turn_count.
+			mode = "mid_turn"
+			closedTurn, err := scanTurnRow(pgTx.exec.QueryRow(ctx, `
+				UPDATE issue_turns
+				SET completed_at = NOW(),
+				    outcome = $2,
+				    log_path = CASE WHEN $3 <> '' THEN $3 ELSE log_path END
+				WHERE id = $1
+				RETURNING id, issue_id, $4::text, turn_number, agent_role, linux_user, cli_runner,
+				          model_id, effort_level, decision_payload, session_id, log_path,
+				          cost_usd::double precision, base_sha, head_sha, outcome, started_at, completed_at
+			`, openTurnID, outcome, strings.TrimSpace(req.LogPath), iss.ID))
+			if err != nil {
+				return mapPGError("close crashed turn during recover", err)
+			}
+			recoveredTurn = closedTurn
+
+			if iss.TurnCount >= iss.MaxTurns {
+				targetStatus = model.StatusNeedsHuman
+			} else if hasFeedback {
+				targetStatus = model.StatusChangesRequested
+			} else {
+				targetStatus = model.StatusTriaged
+			}
+		} else {
+			// Pre-turn orphaned claim (died between `pb issue claim` and `pb turn start`):
+			// reset back to claimable state without burning a turn!
+			mode = "pre_turn"
+			if iss.TurnCount > 0 || hasFeedback {
+				targetStatus = model.StatusChangesRequested
+			} else {
+				targetStatus = model.StatusTriaged
+			}
+		}
+
+		// Clear stale claim lease metadata so the next worker can pick it up cleanly.
+		iss.Owner = ""
+		iss.LeaseUntil = ""
+		fmBytes, err := marshalIssueFrontmatter(iss)
+		if err != nil {
+			return err
+		}
+
+		updatedIss, _, err := scanIssueRow(pgTx.exec.QueryRow(ctx, `
+			UPDATE issues
+			SET status = $2,
+			    frontmatter = $3,
+			    updated_at = NOW()
+			WHERE id = $1
+			RETURNING `+selectIssueCols,
+			dbID, targetStatus, fmBytes,
+		))
+		if err != nil {
+			return mapPGError("update issue during recover", err)
+		}
+
+		evTurn := openTurnNum
+		_ = pgTx.notifyEvent(ctx, model.Event{
+			Type:       "issue.recovered",
+			Project:    pgTx.projectSlug,
+			IssueKey:   updatedIss.ID,
+			Status:     updatedIss.Status,
+			TurnNumber: evTurn,
+			Actor:      "reconciler",
+		})
+
+		result = &model.RecoverIssueResult{
+			Issue:          updatedIss,
+			RecoveredTurn:  recoveredTurn,
+			Mode:           mode,
+			PreviousStatus: model.StatusInProgress,
+			NewStatus:      updatedIss.Status,
+			Reason:         reason,
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
 // GetIssueContext builds a single-call context bundle containing:
 // - the issue spec
 // - active global + project rules
@@ -866,13 +1071,14 @@ func scanTurnRow(scanner interface{ Scan(dest ...any) error }) (*model.IssueTurn
 	var (
 		t           model.IssueTurn
 		decRaw      []byte
+		headSHA     *string
 		startedAt   time.Time
 		completedAt *time.Time
 	)
 	err := scanner.Scan(
 		&t.ID, &t.IssueID, &t.IssueKey, &t.TurnNumber, &t.AgentRole, &t.LinuxUser,
 		&t.CLIRunner, &t.ModelID, &t.EffortLevel, &decRaw, &t.SessionID, &t.LogPath,
-		&t.CostUSD, &t.BaseSHA, &t.HeadSHA, &t.Outcome, &startedAt, &completedAt,
+		&t.CostUSD, &t.BaseSHA, &headSHA, &t.Outcome, &startedAt, &completedAt,
 	)
 	if err != nil {
 		return nil, err
@@ -880,9 +1086,14 @@ func scanTurnRow(scanner interface{ Scan(dest ...any) error }) (*model.IssueTurn
 	if len(decRaw) > 0 {
 		t.DecisionPayload = json.RawMessage(decRaw)
 	}
+	if headSHA != nil && *headSHA != "" {
+		s := *headSHA
+		t.HeadSHA = &s
+	}
 	t.StartedAt = model.FormatTimeUTC(startedAt)
 	if completedAt != nil {
-		t.CompletedAt = model.FormatTimeUTC(*completedAt)
+		s := model.FormatTimeUTC(*completedAt)
+		t.CompletedAt = &s
 	}
 	return &t, nil
 }

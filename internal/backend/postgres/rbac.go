@@ -14,6 +14,7 @@ var rbacFS embed.FS
 
 // ServiceRoles lists the OS-isolated Linux service accounts configured by setup-roles.
 var ServiceRoles = []string{
+	"svc-orch",
 	"svc-scrum",
 	"svc-builder",
 	"svc-qa",

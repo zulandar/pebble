@@ -15,11 +15,14 @@ func TestSetupRolesSQLCoversAllRolesAndRLSPolicies(t *testing.T) {
 	}
 
 	required := []string{
+		`'svc-orch'`,
 		`'svc-scrum'`,
 		`'svc-builder'`,
 		`'svc-qa'`,
 		`'svc-security'`,
 		`'svc-merger'`,
+		`GRANT CONNECT ON DATABASE`,
+		`REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM "svc-orch"`,
 		`ALTER TABLE issues ENABLE ROW LEVEL SECURITY`,
 		`ALTER TABLE issue_turns ENABLE ROW LEVEL SECURITY`,
 		`ALTER TABLE issue_reviews ENABLE ROW LEVEL SECURITY`,
@@ -29,6 +32,8 @@ func TestSetupRolesSQLCoversAllRolesAndRLSPolicies(t *testing.T) {
 		`status NOT IN ('signed_off', 'approved')`,
 		`pebble_issues_merger_signoff`,
 		`pebble_issues_merger_escalate`,
+		`pebble_turns_scrum_update`,
+		`linux_user = current_user OR completed_at IS NULL`,
 		`pebble_reviews_reviewer_insert`,
 		`reviewer_role = current_user AND linux_user = current_user`,
 		`pebble_rules_builder_insert`,
@@ -53,8 +58,11 @@ func TestMigrationsIncludeReviewBarrierTrigger(t *testing.T) {
 	if len(migs) < 2 {
 		t.Fatalf("expected at least 2 migrations, got %d", len(migs))
 	}
-	if !strings.Contains(migs[1].SQL, "pebble_apply_review_barrier") || !strings.Contains(migs[1].SQL, "SECURITY DEFINER") {
-		t.Fatalf("expected 002 migration to define SECURITY DEFINER review barrier trigger")
+	if !strings.Contains(migs[1].SQL, "pebble_apply_review_barrier") ||
+		!strings.Contains(migs[1].SQL, "SECURITY DEFINER") ||
+		!strings.Contains(migs[1].SQL, "SET search_path = pg_catalog, public") ||
+		!strings.Contains(migs[1].SQL, "NEW.head_sha <> v_active_head_sha") {
+		t.Fatalf("expected 002 migration to define SECURITY DEFINER review barrier trigger with locked search_path and stale-SHA guard")
 	}
 }
 

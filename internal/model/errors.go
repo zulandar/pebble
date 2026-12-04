@@ -13,10 +13,26 @@ const (
 	ExitVerifyFailed = 3
 )
 
-// CLIError represents a structured error with an associated process exit code.
+// Machine-readable error codes emitted in `--json` error envelopes.
+const (
+	ErrCodeValidation   = "validation_error"
+	ErrCodeNotFound     = "not_found"
+	ErrCodeConflict     = "conflict"
+	ErrCodeVerifyFailed = "verify_failed"
+	ErrCodeInternal     = "internal_error"
+)
+
+// CLIError represents a structured error with an associated process exit code and machine-readable code.
 type CLIError struct {
 	Code    int
+	ErrCode string
 	Message string
+}
+
+// JSONErrorEnvelope is the frozen `--json` error object emitted on non-zero exits.
+type JSONErrorEnvelope struct {
+	Error string `json:"error"`
+	Code  string `json:"code"`
 }
 
 func (e *CLIError) Error() string {
@@ -35,20 +51,37 @@ func ExitCode(err error) int {
 	return ExitError
 }
 
+// ErrorCode extracts the machine-readable error code string from err.
+func ErrorCode(err error) string {
+	if err == nil {
+		return ""
+	}
+	var cliErr *CLIError
+	if errors.As(err, &cliErr) && cliErr.ErrCode != "" {
+		return cliErr.ErrCode
+	}
+	return ErrCodeInternal
+}
+
+// IsNotFound reports whether err represents a not-found condition.
+func IsNotFound(err error) bool {
+	return ErrorCode(err) == ErrCodeNotFound
+}
+
 func ErrValidation(format string, args ...any) error {
-	return &CLIError{Code: ExitError, Message: fmt.Sprintf(format, args...)}
+	return &CLIError{Code: ExitError, ErrCode: ErrCodeValidation, Message: fmt.Sprintf(format, args...)}
 }
 
 func ErrNotFound(format string, args ...any) error {
-	return &CLIError{Code: ExitError, Message: fmt.Sprintf(format, args...)}
+	return &CLIError{Code: ExitError, ErrCode: ErrCodeNotFound, Message: fmt.Sprintf(format, args...)}
 }
 
 func ErrConflict(format string, args ...any) error {
-	return &CLIError{Code: ExitConflict, Message: fmt.Sprintf(format, args...)}
+	return &CLIError{Code: ExitConflict, ErrCode: ErrCodeConflict, Message: fmt.Sprintf(format, args...)}
 }
 
 func ErrVerify(format string, args ...any) error {
-	return &CLIError{Code: ExitVerifyFailed, Message: fmt.Sprintf(format, args...)}
+	return &CLIError{Code: ExitVerifyFailed, ErrCode: ErrCodeVerifyFailed, Message: fmt.Sprintf(format, args...)}
 }
 
 // Levenshtein computes the edit distance between two strings (case-insensitive).

@@ -16,11 +16,12 @@ import (
 func newIssueCmd(app *App) *cobra.Command {
 	issueCmd := &cobra.Command{
 		Use:   "issue",
-		Short: "Orchestration issue lifecycle commands (claim, signoff)",
+		Short: "Orchestration issue lifecycle commands (claim, recover, signoff)",
 	}
 
 	issueCmd.AddCommand(
 		newIssueClaimCmd(app),
+		newIssueRecoverCmd(app),
 		newIssueSignoffCmd(app),
 	)
 	return issueCmd
@@ -74,11 +75,24 @@ func newIssueClaimCmd(app *App) *cobra.Command {
 				Now:   app.now(),
 			})
 			if err != nil {
+				if model.IsNotFound(err) {
+					if app.JSON {
+						return render.WriteJSON(app.Out, model.ClaimIssueResult{
+							Claimed: false,
+							Issue:   nil,
+						})
+					}
+					fmt.Fprintln(app.Out, "No claimable ready issues.")
+					return nil
+				}
 				return err
 			}
 
 			if app.JSON {
-				return render.WriteJSON(app.Out, claimed)
+				return render.WriteJSON(app.Out, model.ClaimIssueResult{
+					Claimed: true,
+					Issue:   claimed,
+				})
 			}
 			fmt.Fprintf(app.Out, "Claimed %s [%s]: %s\n", claimed.ID, claimed.Status, claimed.Title)
 			return nil
@@ -90,6 +104,50 @@ func newIssueClaimCmd(app *App) *cobra.Command {
 	cmd.Flags().StringVar(&ttlStr, "ttl", "", "Lease duration (default from config.yaml)")
 	cmd.Flags().StringVar(&issueType, "type", "", "Filter by issue type")
 	cmd.Flags().StringVar(&label, "label", "", "Filter by label")
+	return cmd
+}
+
+func newIssueRecoverCmd(app *App) *cobra.Command {
+	var (
+		reason  string
+		outcome string
+		logPath string
+	)
+
+	cmd := &cobra.Command{
+		Use:   "recover <issue-key>",
+		Short: "Atomically recover a stuck in_progress issue (pre-turn orphaned claim or mid-turn crashed/OOM worker)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			st, err := app.openBackend(ctx)
+			if err != nil {
+				return err
+			}
+			defer st.Close()
+
+			res, err := st.RecoverIssue(ctx, model.RecoverIssueRequest{
+				IssueKey: strings.TrimSpace(args[0]),
+				Reason:   strings.TrimSpace(reason),
+				Outcome:  strings.TrimSpace(outcome),
+				LogPath:  strings.TrimSpace(logPath),
+			})
+			if err != nil {
+				return err
+			}
+
+			if app.JSON {
+				return render.WriteJSON(app.Out, res)
+			}
+			fmt.Fprintf(app.Out, "Recovered %s (%s): %s -> %s (%s)\n",
+				res.Issue.ID, res.Mode, res.PreviousStatus, res.NewStatus, res.Reason)
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&reason, "reason", "", "Reason for recovery (required)")
+	cmd.Flags().StringVar(&outcome, "outcome", model.OutcomeAborted, "Turn outcome when closing an unfinished mid-turn crash (aborted|timed_out|failed)")
+	cmd.Flags().StringVar(&logPath, "log-path", "", "Optional external crash/unit log path")
 	return cmd
 }
 
@@ -301,8 +359,8 @@ func newTurnCompleteCmd(app *App) *cobra.Command {
 	}
 
 	cmd.Flags().IntVar(&turnNumber, "turn", 0, "Turn number to complete (defaults to issue's latest turn)")
-	cmd.Flags().StringVar(&headSHA, "head-sha", "", "Pushed commit HEAD SHA")
-	cmd.Flags().StringVar(&outcome, "outcome", model.StatusInReview, "Turn outcome (in_review|failed|blocked|needs_human)")
+	cmd.Flags().StringVar(&headSHA, "head-sha", "", "Pushed commit HEAD SHA (required for in_review/completed; optional/NULL for failed/aborted/timed_out)")
+	cmd.Flags().StringVar(&outcome, "outcome", model.OutcomeInReview, "Turn outcome (in_review|completed|failed|aborted|timed_out|blocked|needs_human)")
 	cmd.Flags().Float64Var(&costUSD, "cost-usd", 0, "Execution cost in USD")
 	cmd.Flags().StringVar(&sessionID, "session-id", "", "Runner session identifier")
 	cmd.Flags().StringVar(&logPath, "log-path", "", "External execution log path")
@@ -424,8 +482,8 @@ func newReviewBarrierCmd(app *App) *cobra.Command {
 			if app.JSON {
 				return render.WriteJSON(app.Out, res)
 			}
-			fmt.Fprintf(app.Out, "Barrier %s turn=%d sha=%s complete=%v outcome=%s\n",
-				res.IssueKey, res.TurnNumber, res.HeadSHA, res.Complete, res.Outcome)
+			fmt.Fprintf(app.Out, "Barrier %s turn=%d sha=%s is_active_sha=%v complete=%v outcome=%s\n",
+				res.IssueKey, res.TurnNumber, res.HeadSHA, res.IsActiveSHA, res.Complete, res.Outcome)
 			if len(res.SubmittedReviewers) > 0 {
 				fmt.Fprintf(app.Out, "  Submitted: %s\n", strings.Join(res.SubmittedReviewers, ", "))
 			}

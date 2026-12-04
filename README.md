@@ -5,14 +5,15 @@ A lean, dual-backend, dependency-aware **issue tracker + Architecture Decision R
 Pebble supports two storage backends behind a clean pluggable Go `backend.Store` interface:
 
 1. **Standalone Markdown + SQLite (`markdown`, default):** Small, Git-diffable Markdown files with deterministic YAML frontmatter (`.pebble/issues/`, `docs/adr/`, `.pebble/rules/`) accelerated by a `.gitignore`d pure-Go SQLite + FTS5 cache (`.pebble/.cache/index.db`).
-2. **Multi-Project PostgreSQL (`postgres`, `jackc/pgx/v5`):** Shared multi-project database designed for OS-isolated autonomous AI agent orchestration (`svc-scrum`, `svc-builder`, `svc-qa`, `svc-security`, `svc-merger`) featuring:
+2. **Multi-Project PostgreSQL (`postgres`, `jackc/pgx/v5`):** Shared multi-project database designed for OS-isolated autonomous AI agent orchestration (`svc-orch`, `svc-scrum`, `svc-builder`, `svc-qa`, `svc-security`, `svc-merger`) featuring:
    - **Zero-secret Linux `peer` (`SO_PEERCRED`) auth** over Unix domain sockets (`host=/var/run/postgresql` or `/run/postgresql`)
    - **Ephemeral Git clone support** with no `.pebble/` directory required in target repos
    - **Generated `tsvector` + GIN full-text search** (no custom cache rebuild logic)
    - **Database-enforced RBAC & Row-Level Security (RLS)** keyed on `current_user` (`pb db setup-roles`)
    - **Atomic `SELECT ... FOR UPDATE SKIP LOCKED` task claiming** + `pg_notify('pebble_events', ...)` / `LISTEN`
    - **5-turn hard ceiling** (`CHECK (turn_count <= max_turns)`) with automatic `needs_human` escalation
-   - **Parallel review fan-in barrier** per `(issue_id, turn_number, head_sha, reviewer_role)`
+   - **Parallel review fan-in barrier** per `(issue_id, turn_number, head_sha, reviewer_role)` with locked `SECURITY DEFINER` (`SET search_path = pg_catalog, public`) and stale-SHA race protection (`active_head_sha` guard + `is_active_sha` output)
+   - **Orphaned claim & mid-turn crash/OOM recovery** (`pb issue recover` + head_sha-less `pb turn complete --outcome failed|aborted|timed_out`)
    - **PR-staged rule & ADR governance**: builders stage `proposed` rules/ADRs tied to `source_issue_id`, default queries return only `status = 'active'` (global + current project), and `pb issue signoff` atomically promotes staged rules/ADRs to `active` in the merge transaction.
 
 - **Progressive disclosure:** Compact summaries by default; Decision-only ADR injection when hydrating issue context (`pb show`, `pb next`, `pb context`).
@@ -183,14 +184,26 @@ PostgreSQL `peer` (`SO_PEERCRED`) authentication maps each Linux service account
 
 | Linux Role | Permitted Operations | Database-Enforced Blocks |
 | --- | --- | --- |
-| `svc-scrum` | Create/triage/update issues, dependencies, Gemini Decisions routing metadata, escalate to `blocked` / `needs_human` | Cannot set `status = 'signed_off'` |
-| `svc-builder` | Claim `triaged`/`changes_requested` issues (`turn_count < max_turns`), write own `issue_turns`, stage `rules`/`adrs` with `status = 'proposed'` + `source_issue_id`, move issue to `in_review` | Blocked from inserting `issue_reviews`, promoting rules/ADRs to `active`, or setting `approved` / `signed_off` |
+| `svc-orch` | Read-only daemon role for `pebble-orchd`: `SELECT` across all tables + `LISTEN pebble_events` and reconciliation sweeps | Zero `INSERT`, `UPDATE`, `DELETE`, or sequence privileges across all tables |
+| `svc-scrum` | Create/triage/update issues, dependencies, Gemini Decisions routing metadata, escalate to `blocked` / `needs_human`, and run `pb issue recover` to clean up orphaned claims or unfinished crashed turns | Cannot set `status = 'signed_off'` or mutate completed builder turns |
+| `svc-builder` | Claim `triaged`/`changes_requested` issues (`turn_count < max_turns`), write own `issue_turns`, stage `rules`/`adrs` with `status = 'proposed'` + `source_issue_id`, complete reviewable (`in_review`) or crashed (`failed`/`aborted`/`timed_out`) turns | Blocked from inserting `issue_reviews`, promoting rules/ADRs to `active`, or setting `approved` / `signed_off` |
 | `svc-qa`, `svc-security` | Read full issue context (including PR-staged `proposed` rules/ADRs) and submit `issue_reviews` where `reviewer_role = current_user` | Blocked from impersonating another reviewer or updating/signing off `issues` |
 | `svc-merger` | Transition `approved` issues to `signed_off` and atomically promote linked `proposed` rules/ADRs to `active` in one DB transaction (or mark Turn 5 exhaustion as `needs_human`) | Cannot sign off issues whose review barrier has not reached `approved` |
 
-### 3. Headless Agent Orchestration Workflow
+### 3. Frozen `pb --json` Subprocess Contract
 
-All orchestration commands emit strict `--json` on stdout with deterministic exit codes (`0` success, `1` validation/not-found, `2` lock/RLS/cap/barrier conflict, `3` verify failed):
+External orchestrators (`pebble-orchd`) invoke `/usr/local/bin/pb ... --json` under role-specific Linux UIDs:
+
+- **Strict stdout discipline:** With `--json`, `stdout` always contains a single valid JSON document (diagnostics and warnings go strictly to `stderr`).
+- **Structured error envelope:** Any non-zero exit with `--json` emits `{"error": "<message>", "code": "<validation_error|not_found|conflict|verify_failed|internal_error>"}` on `stdout` alongside the deterministic exit code (`1` error/not-found, `2` lock/RLS/cap/conflict, `3` verify failed).
+- **Empty-queue semantics (`pb issue claim --json`):** Always exits `0` on a healthy database call:
+  - Issue claimed: `{"claimed": true, "issue": { ... }}` (with `updated_at`)
+  - Queue empty: `{"claimed": false, "issue": null}`
+  - Non-zero exit indicates a real database/auth/RLS/validation error (never confused with an empty queue).
+- **Stale-SHA barrier reporting (`pb review barrier --json`):** Includes `"active_head_sha"` and `"is_active_sha": true|false` so orchestrators can ignore stale verdicts from superseded turns; the DB trigger also guards against late reviews mutating a newer turn's state.
+- **Crash & OOM recovery timestamps:** Issue JSON always includes `created_at` / `updated_at`; turn JSON always includes `started_at`, `completed_at` (`null` while open), and `head_sha` (`null` on failed/aborted/timed-out turns without a pushed commit).
+
+### 4. Headless Agent Orchestration Workflow
 
 ```bash
 # Builder (running as OS user svc-builder inside an ephemeral git clone):
@@ -205,8 +218,14 @@ pb rule set jwt-alg-whitelist --title "Whitelist JWT alg" \
   --status proposed --source-issue PAY-42 --pr-number 17 \
   --body "Pin EdDSA/RS256 only." --json
 
-# Push PR commit and complete the turn (moves issue to in_review; Turn 5 failure -> needs_human):
+# Push PR commit and complete the turn (--head-sha required for in_review/completed):
 pb turn complete PAY-42 --head-sha "$HEAD_SHA" --outcome in_review --cost-usd 0.42 --json
+
+# Or if a worker times out / fails without pushing a commit (--head-sha omitted -> SQL NULL):
+# pb turn complete PAY-42 --outcome timed_out --log-path /var/log/pb/pay-42-t1.log --json
+
+# External reconciler (svc-scrum) recovering a pre-turn orphaned claim or mid-turn SIGKILL/OOM:
+# pb issue recover PAY-42 --reason "systemd unit OOMKilled (exit 137)" --outcome aborted --json
 
 # Parallel reviewers (svc-security and svc-qa):
 pb review submit PAY-42 --sha "$HEAD_SHA" --verdict approved \
@@ -217,7 +236,7 @@ pb review barrier PAY-42 --sha "$HEAD_SHA" --json
 pb issue signoff PAY-42 --merge-sha "$MERGE_SHA" --reason "merged to main" --json
 ```
 
-### 4. One-Command Markdown-to-PostgreSQL Migration
+### 5. One-Command Markdown-to-PostgreSQL Migration
 
 Import an existing Git-tracked Pebble repository into PostgreSQL idempotently:
 
@@ -261,12 +280,13 @@ Every command supports `--json` for strict machine-readable output on stdout (di
 | `pb adr <new\|list\|show\|accept\|reject\|supersede>` | Full ADR lifecycle (`--status`, `--source-issue`, `--pr-number`, `--global`) |
 | `pb rule <set\|get\|list\|rm\|supersede>` | Manage scoped rules (`--status proposed\|active`, `--source-issue`, `--pr-number`, `--global`) |
 | `pb context [issue-key] [--issue] [--file]... [--tag]... [--query "..."] [--full]` | Single-call issue context bundle (with staged rules/ADRs + deduplicated latest findings) or filtered knowledge retrieval |
-| `pb issue claim [--role <role>] [--json]` | Atomically claim next eligible ready issue via `SKIP LOCKED` |
+| `pb issue claim [--role <role>] [--json]` | Atomically claim next eligible ready issue via `SKIP LOCKED` (`{"claimed":false,"issue":null}` exit 0 when empty) |
+| `pb issue recover <issue-key> --reason <text> [--outcome aborted\|timed_out] [--json]` | Atomically recover a pre-turn orphaned claim or mid-turn crashed/OOM'd `in_progress` issue |
 | `pb issue signoff <issue-key> [--merge-sha <sha>] [--json]` | Atomically sign off an `approved` issue and promote linked `proposed` rules/ADRs to `active` |
 | `pb turn start <issue-key> [--runner] [--model] [--effort] [--decision-json] [--json]` | Increment/validate 5-turn cap and record turn start |
-| `pb turn complete <issue-key> [--head-sha] [--outcome] [--cost-usd] [--json]` | Complete turn, update `active_head_sha`, move to `in_review` (or `needs_human` on Turn 5 failure) |
+| `pb turn complete <issue-key> [--head-sha] [--outcome] [--cost-usd] [--json]` | Complete turn (`--head-sha` required for `in_review`/`completed`; omitted/NULL allowed for `failed`/`aborted`/`timed_out` with retry or Turn 5 `needs_human`) |
 | `pb review submit <issue-key> --sha <sha> --verdict <approved\|changes_requested\|comment> [--findings]` | Submit reviewer verdict for `(issue, turn, head_sha, reviewer_role)` |
-| `pb review barrier <issue-key> [--sha <sha>] [--json]` | Evaluate parallel review fan-in barrier across `required_reviewers` |
+| `pb review barrier <issue-key> [--sha <sha>] [--json]` | Evaluate parallel review fan-in barrier across `required_reviewers` (includes `is_active_sha`) |
 | `pb db migrate [--database-url ...] [--json]` | Apply embedded PostgreSQL schema migrations idempotently |
 | `pb db setup-roles [--database-url ...] [--json]` | Provision PostgreSQL service roles, grants, and RLS policies idempotently |
 | `pb import beads <issues.jsonl>` | Migrate issues from `bd export` JSONL into local Markdown |

@@ -223,7 +223,7 @@ func scanIssueRow(scanner interface{ Scan(dest ...any) error }) (*model.Issue, i
 		prNum         *int
 		prBranch      string
 		baseBranch    string
-		activeHeadSHA string
+		activeHeadSHA *string
 		createdAt     time.Time
 		updatedAt     time.Time
 		closedAt      *time.Time
@@ -266,8 +266,10 @@ func scanIssueRow(scanner interface{ Scan(dest ...any) error }) (*model.Issue, i
 		MaxTurns:       maxTurns,
 		PRBranch:       prBranch,
 		BaseBranch:     baseBranch,
-		ActiveHeadSHA:  activeHeadSHA,
 		Body:           body,
+	}
+	if activeHeadSHA != nil {
+		iss.ActiveHeadSHA = *activeHeadSHA
 	}
 	if prNum != nil {
 		iss.ForgejoPRNumber = *prNum
@@ -382,7 +384,7 @@ func (s *Store) CreateIssue(ctx context.Context, issue *model.Issue) (*model.Iss
 		) VALUES (
 			$1, $2, $3, $4, $5, $6, $7,
 			$8, $9, $10, $11, $12,
-			$13, $14, $15, $16, $17
+			$13, $14, $15, NULLIF($16, ''), $17
 		)
 		RETURNING `+selectIssueCols,
 		projID, issue.ID, issue.Title, issue.Body, issue.Type, issue.Priority, labels,
@@ -453,7 +455,7 @@ func (s *Store) UpdateIssue(ctx context.Context, issue *model.Issue) (*model.Iss
 			forgejo_pr_number = $13,
 			pr_branch = $14,
 			base_branch = $15,
-			active_head_sha = $16,
+			active_head_sha = NULLIF($16, ''),
 			closed_at = $17,
 			updated_at = NOW()
 		WHERE project_id = $1 AND issue_key = $2

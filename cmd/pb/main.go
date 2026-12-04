@@ -1,7 +1,6 @@
 package main
 
 import (
-	"fmt"
 	"os"
 
 	"github.com/zulandar/pebble/internal/cli"
@@ -10,9 +9,7 @@ import (
 
 func main() {
 	app := cli.DefaultApp()
-	root := cli.NewRootCmd(app)
-	if err := root.Execute(); err != nil {
-		fmt.Fprintf(os.Stderr, "error: %s\n", err.Error())
+	if err := cli.Execute(app, os.Args[1:]); err != nil {
 		os.Exit(model.ExitCode(err))
 	}
 }

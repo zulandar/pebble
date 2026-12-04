@@ -1,33 +1,51 @@
 -- setup_roles.sql
 -- Idempotent RBAC & Row-Level Security (RLS) setup for OS-isolated Linux service accounts
 -- authenticating via PostgreSQL kernel peer (SO_PEERCRED) authentication.
+--
+-- Roles:
+--   svc-orch     : read-only daemon role for pebble-orchd (LISTEN pebble_events + reconciliation sweeps)
+--   svc-scrum    : triage/router/reconciler (create/update issues, recover orphaned claims & crashed turns)
+--   svc-builder  : claim eligible issues, write own turns, stage proposed rules/ADRs, move to in_review
+--   svc-qa       : read context & submit own issue_reviews (blocked from mutating issues)
+--   svc-security : read context & submit own issue_reviews (blocked from mutating issues)
+--   svc-merger   : sign off approved issues & promote linked proposed rules/ADRs atomically
 
 DO $$
 DECLARE
     r TEXT;
 BEGIN
-    FOREACH r IN ARRAY ARRAY['svc-scrum', 'svc-builder', 'svc-qa', 'svc-security', 'svc-merger']
+    FOREACH r IN ARRAY ARRAY['svc-orch', 'svc-scrum', 'svc-builder', 'svc-qa', 'svc-security', 'svc-merger']
     LOOP
         IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN
             EXECUTE format('CREATE ROLE %I LOGIN', r);
         END IF;
     END LOOP;
+
+    -- Ensure all orchestration service roles can connect to the current database.
+    EXECUTE format(
+        'GRANT CONNECT ON DATABASE %I TO "svc-orch", "svc-scrum", "svc-builder", "svc-qa", "svc-security", "svc-merger"',
+        current_database()
+    );
 END
 $$;
 
--- Least-privilege table grants.
+-- Least-privilege table & sequence grants.
 REVOKE ALL ON projects, issues, issue_dependencies, issue_turns, issue_reviews, rules, adrs FROM PUBLIC;
 REVOKE ALL ON projects, issues, issue_dependencies, issue_turns, issue_reviews, rules, adrs
-    FROM "svc-scrum", "svc-builder", "svc-qa", "svc-security", "svc-merger";
+    FROM "svc-orch", "svc-scrum", "svc-builder", "svc-qa", "svc-security", "svc-merger";
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM "svc-orch";
 
-GRANT USAGE ON SCHEMA public TO "svc-scrum", "svc-builder", "svc-qa", "svc-security", "svc-merger";
-GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO "svc-scrum", "svc-builder", "svc-qa", "svc-security", "svc-merger";
+GRANT USAGE ON SCHEMA public TO "svc-orch", "svc-scrum", "svc-builder", "svc-qa", "svc-security", "svc-merger";
 
--- Read access for all orchestration roles.
-GRANT SELECT ON projects, issues, issue_dependencies, issue_turns, issue_reviews, rules, adrs
+-- Sequences granted only to roles that may insert rows (explicitly NOT svc-orch).
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public
     TO "svc-scrum", "svc-builder", "svc-qa", "svc-security", "svc-merger";
 
--- svc-scrum: triage/router (create/update issues, dependencies, routing metadata, escalate).
+-- Read access for all 6 orchestration roles (svc-orch gets SELECT ONLY across all tables).
+GRANT SELECT ON projects, issues, issue_dependencies, issue_turns, issue_reviews, rules, adrs
+    TO "svc-orch", "svc-scrum", "svc-builder", "svc-qa", "svc-security", "svc-merger";
+
+-- svc-scrum: triage/router/reconciler (create/update issues, dependencies, recover crashed turns).
 GRANT INSERT, UPDATE ON projects TO "svc-scrum";
 GRANT INSERT, UPDATE ON issues TO "svc-scrum";
 GRANT INSERT, UPDATE, DELETE ON issue_dependencies TO "svc-scrum";
@@ -57,7 +75,7 @@ ALTER TABLE adrs ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS pebble_issues_select_all ON issues;
 CREATE POLICY pebble_issues_select_all ON issues
     FOR SELECT
-    TO "svc-scrum", "svc-builder", "svc-qa", "svc-security", "svc-merger"
+    TO "svc-orch", "svc-scrum", "svc-builder", "svc-qa", "svc-security", "svc-merger"
     USING (true);
 
 DROP POLICY IF EXISTS pebble_issues_scrum_insert ON issues;
@@ -82,7 +100,7 @@ CREATE POLICY pebble_issues_builder_update ON issues
         AND turn_count <= max_turns
     )
     WITH CHECK (
-        status IN ('in_progress', 'in_review', 'needs_human')
+        status IN ('triaged', 'changes_requested', 'in_progress', 'in_review', 'needs_human')
         AND status NOT IN ('signed_off', 'approved')
         AND turn_count <= max_turns
     );
@@ -105,7 +123,7 @@ CREATE POLICY pebble_issues_merger_escalate ON issues
 DROP POLICY IF EXISTS pebble_turns_select_all ON issue_turns;
 CREATE POLICY pebble_turns_select_all ON issue_turns
     FOR SELECT
-    TO "svc-scrum", "svc-builder", "svc-qa", "svc-security", "svc-merger"
+    TO "svc-orch", "svc-scrum", "svc-builder", "svc-qa", "svc-security", "svc-merger"
     USING (true);
 
 DROP POLICY IF EXISTS pebble_turns_builder_insert ON issue_turns;
@@ -127,18 +145,20 @@ CREATE POLICY pebble_turns_scrum_insert ON issue_turns
     TO "svc-scrum"
     WITH CHECK (linux_user = current_user);
 
+-- svc-scrum may update its own turns OR close any unfinished (completed_at IS NULL) crashed turn
+-- during external reconciler recovery (`pb issue recover`) with a failure/abort outcome.
 DROP POLICY IF EXISTS pebble_turns_scrum_update ON issue_turns;
 CREATE POLICY pebble_turns_scrum_update ON issue_turns
     FOR UPDATE
     TO "svc-scrum"
-    USING (linux_user = current_user)
-    WITH CHECK (linux_user = current_user);
+    USING (linux_user = current_user OR completed_at IS NULL)
+    WITH CHECK (linux_user = current_user OR outcome IN ('aborted', 'timed_out', 'failed'));
 
 -- ===== issue_reviews RLS policies =====
 DROP POLICY IF EXISTS pebble_reviews_select_all ON issue_reviews;
 CREATE POLICY pebble_reviews_select_all ON issue_reviews
     FOR SELECT
-    TO "svc-scrum", "svc-builder", "svc-qa", "svc-security", "svc-merger"
+    TO "svc-orch", "svc-scrum", "svc-builder", "svc-qa", "svc-security", "svc-merger"
     USING (true);
 
 DROP POLICY IF EXISTS pebble_reviews_reviewer_insert ON issue_reviews;
@@ -158,7 +178,7 @@ CREATE POLICY pebble_reviews_reviewer_update ON issue_reviews
 DROP POLICY IF EXISTS pebble_rules_select_all ON rules;
 CREATE POLICY pebble_rules_select_all ON rules
     FOR SELECT
-    TO "svc-scrum", "svc-builder", "svc-qa", "svc-security", "svc-merger"
+    TO "svc-orch", "svc-scrum", "svc-builder", "svc-qa", "svc-security", "svc-merger"
     USING (true);
 
 DROP POLICY IF EXISTS pebble_rules_builder_insert ON rules;
@@ -185,7 +205,7 @@ CREATE POLICY pebble_rules_merger_promote ON rules
 DROP POLICY IF EXISTS pebble_adrs_select_all ON adrs;
 CREATE POLICY pebble_adrs_select_all ON adrs
     FOR SELECT
-    TO "svc-scrum", "svc-builder", "svc-qa", "svc-security", "svc-merger"
+    TO "svc-orch", "svc-scrum", "svc-builder", "svc-qa", "svc-security", "svc-merger"
     USING (true);
 
 DROP POLICY IF EXISTS pebble_adrs_builder_insert ON adrs;

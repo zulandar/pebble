@@ -108,6 +108,41 @@ func NewRootCmd(app *App) *cobra.Command {
 	return root
 }
 
+// Execute runs the CLI command tree with args and formats any error according to the
+// frozen subprocess contract: when `--json` is enabled, stdout emits a single JSON
+// error object `{"error": "...", "code": "..."}` and nothing else; otherwise errors go to stderr.
+func Execute(app *App, args []string) error {
+	root := NewRootCmd(app)
+	if args != nil {
+		root.SetArgs(args)
+	}
+	err := root.Execute()
+	if err != nil {
+		wantJSON := app.JSON || hasJSONFlag(args)
+		if wantJSON {
+			_ = render.WriteJSON(app.Out, model.JSONErrorEnvelope{
+				Error: err.Error(),
+				Code:  model.ErrorCode(err),
+			})
+		} else {
+			_, _ = io.WriteString(app.Err, "error: "+err.Error()+"\n")
+		}
+	}
+	return err
+}
+
+func hasJSONFlag(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		if a == "--json" || a == "--json=true" {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *App) resolveConfig() (*backend.ResolvedConfig, error) {
 	return backend.ResolveConfig(backend.ResolveOptions{
 		WorkDir:             a.WorkDir,

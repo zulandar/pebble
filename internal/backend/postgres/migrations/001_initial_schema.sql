@@ -43,7 +43,7 @@ CREATE TABLE IF NOT EXISTS issues (
     forgejo_pr_number INT,
     pr_branch         TEXT NOT NULL DEFAULT '',
     base_branch       TEXT NOT NULL DEFAULT '',
-    active_head_sha   TEXT NOT NULL DEFAULT '',
+    active_head_sha   TEXT,
     search_tsv        tsvector GENERATED ALWAYS AS (
                           setweight(to_tsvector('english', coalesce(issue_key, '')), 'A') ||
                           setweight(to_tsvector('english', coalesce(title, '')), 'A') ||
@@ -89,7 +89,7 @@ CREATE TABLE IF NOT EXISTS issue_turns (
     log_path         TEXT NOT NULL DEFAULT '',
     cost_usd         NUMERIC(10,6) NOT NULL DEFAULT 0,
     base_sha         TEXT NOT NULL DEFAULT '',
-    head_sha         TEXT NOT NULL DEFAULT '',
+    head_sha         TEXT,
     outcome          TEXT NOT NULL DEFAULT '',
     started_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     completed_at     TIMESTAMPTZ,

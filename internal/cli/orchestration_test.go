@@ -89,6 +89,13 @@ func (m *memoryOrchStore) CreateIssue(_ context.Context, iss *model.Issue) (*mod
 	if cp.MaxTurns <= 0 {
 		cp.MaxTurns = model.DefaultMaxTurns
 	}
+	nowStr := model.FormatTimeUTC(time.Now().UTC())
+	if cp.CreatedAt == "" {
+		cp.CreatedAt = nowStr
+	}
+	if cp.UpdatedAt == "" {
+		cp.UpdatedAt = nowStr
+	}
 	m.issues[cp.ID] = &cp
 	return &cp, nil
 }
@@ -100,6 +107,7 @@ func (m *memoryOrchStore) UpdateIssue(_ context.Context, iss *model.Issue) (*mod
 	if cp.MaxTurns <= 0 {
 		cp.MaxTurns = model.DefaultMaxTurns
 	}
+	cp.UpdatedAt = model.FormatTimeUTC(time.Now().UTC())
 	m.issues[cp.ID] = &cp
 	return &cp, nil
 }
@@ -343,21 +351,38 @@ func (m *memoryOrchStore) CompleteTurn(_ context.Context, req model.CompleteTurn
 	if target == nil {
 		return nil, nil, model.ErrNotFound("turn %d not found", turnNum)
 	}
-	target.HeadSHA = req.HeadSHA
-	target.Outcome = req.Outcome
-	target.CostUSD = req.CostUSD
-	target.CompletedAt = model.FormatTimeUTC(time.Now().UTC())
-	if req.HeadSHA != "" {
-		iss.ActiveHeadSHA = req.HeadSHA
+	outcome := req.Outcome
+	if outcome == "" {
+		outcome = model.OutcomeInReview
 	}
-	if req.Outcome == "failed" {
+	requireSHA := outcome == model.OutcomeInReview || outcome == model.OutcomeCompleted || outcome == "success" || outcome == "succeeded"
+	if requireSHA && req.HeadSHA == "" {
+		return nil, nil, model.ErrValidation("--head-sha is required for outcome %q", outcome)
+	}
+	if req.HeadSHA != "" {
+		s := req.HeadSHA
+		target.HeadSHA = &s
+	} else {
+		target.HeadSHA = nil
+	}
+	target.Outcome = outcome
+	target.CostUSD = req.CostUSD
+	doneAt := model.FormatTimeUTC(time.Now().UTC())
+	target.CompletedAt = &doneAt
+	iss.UpdatedAt = doneAt
+	if requireSHA {
+		iss.ActiveHeadSHA = req.HeadSHA
+		iss.Status = model.StatusInReview
+	} else if outcome == model.OutcomeFailed || outcome == model.OutcomeAborted || outcome == model.OutcomeTimedOut {
 		if turnNum >= iss.MaxTurns {
 			iss.Status = model.StatusNeedsHuman
-		} else {
+		} else if iss.ForgejoPRNumber > 0 || len(m.reviews[iss.ID]) > 0 {
 			iss.Status = model.StatusChangesRequested
+		} else {
+			iss.Status = model.StatusTriaged
 		}
 	} else {
-		iss.Status = model.StatusInReview
+		iss.Status = outcome
 	}
 	issCp := *iss
 	tCp := *target
@@ -504,6 +529,8 @@ func (m *memoryOrchStore) CheckReviewBarrier(ctx context.Context, issueKey, head
 		IssueKey:           iss.ID,
 		TurnNumber:         turnNumber,
 		HeadSHA:            headSHA,
+		ActiveHeadSHA:      iss.ActiveHeadSHA,
+		IsActiveSHA:        iss.ActiveHeadSHA != "" && headSHA == iss.ActiveHeadSHA,
 		RequiredReviewers:  m.project.RequiredReviewers,
 		SubmittedReviewers: submitted,
 		MissingReviewers:   missing,
@@ -511,6 +538,71 @@ func (m *memoryOrchStore) CheckReviewBarrier(ctx context.Context, issueKey, head
 		Outcome:            outcome,
 		Reviews:            revs,
 		Findings:           model.ConsolidateFindings(revs),
+	}, nil
+}
+
+func (m *memoryOrchStore) RecoverIssue(_ context.Context, req model.RecoverIssueRequest) (*model.RecoverIssueResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if strings.TrimSpace(req.Reason) == "" {
+		return nil, model.ErrValidation("--reason is required")
+	}
+	iss, ok := m.issues[req.IssueKey]
+	if !ok {
+		return nil, model.ErrNotFound("issue %q not found", req.IssueKey)
+	}
+	if iss.Status != model.StatusInProgress {
+		return nil, model.ErrConflict("issue %s status is %q (must be in_progress)", iss.ID, iss.Status)
+	}
+	outcome := req.Outcome
+	if outcome == "" {
+		outcome = model.OutcomeAborted
+	}
+	var openTurn *model.IssueTurn
+	for i := len(m.turns[iss.ID]) - 1; i >= 0; i-- {
+		if m.turns[iss.ID][i].CompletedAt == nil {
+			openTurn = m.turns[iss.ID][i]
+			break
+		}
+	}
+	hasFeedback := iss.ForgejoPRNumber > 0 || len(m.reviews[iss.ID]) > 0
+	nowStr := model.FormatTimeUTC(time.Now().UTC())
+	mode := "pre_turn"
+	var recTurn *model.IssueTurn
+	if openTurn != nil {
+		mode = "mid_turn"
+		openTurn.Outcome = outcome
+		openTurn.CompletedAt = &nowStr
+		if req.LogPath != "" {
+			openTurn.LogPath = req.LogPath
+		}
+		cp := *openTurn
+		recTurn = &cp
+		if iss.TurnCount >= iss.MaxTurns {
+			iss.Status = model.StatusNeedsHuman
+		} else if hasFeedback {
+			iss.Status = model.StatusChangesRequested
+		} else {
+			iss.Status = model.StatusTriaged
+		}
+	} else {
+		if iss.TurnCount > 0 || hasFeedback {
+			iss.Status = model.StatusChangesRequested
+		} else {
+			iss.Status = model.StatusTriaged
+		}
+	}
+	iss.Owner = ""
+	iss.LeaseUntil = ""
+	iss.UpdatedAt = nowStr
+	issCp := *iss
+	return &model.RecoverIssueResult{
+		Issue:          &issCp,
+		RecoveredTurn:  recTurn,
+		Mode:           mode,
+		PreviousStatus: model.StatusInProgress,
+		NewStatus:      iss.Status,
+		Reason:         req.Reason,
 	}, nil
 }
 
@@ -618,9 +710,7 @@ func runOrchPB(t *testing.T, mem *memoryOrchStore, workDir string, args ...strin
 			return mem, nil
 		},
 	}
-	cmd := cli.NewRootCmd(app)
-	cmd.SetArgs(args)
-	err := cmd.Execute()
+	err := cli.Execute(app, args)
 	return outBuf.String(), err
 }
 
@@ -666,12 +756,15 @@ func TestHeadlessOrchestrationLifecycleCLI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("issue claim: %v", err)
 	}
-	var claimed model.Issue
-	if err := json.Unmarshal([]byte(out), &claimed); err != nil {
+	var claimRes model.ClaimIssueResult
+	if err := json.Unmarshal([]byte(out), &claimRes); err != nil {
 		t.Fatalf("decode claim json: %v\n%s", err, out)
 	}
-	if claimed.ID != "PAY-1" || claimed.Status != model.StatusInProgress {
-		t.Fatalf("unexpected claimed issue: %+v", claimed)
+	if !claimRes.Claimed || claimRes.Issue == nil || claimRes.Issue.ID != "PAY-1" || claimRes.Issue.Status != model.StatusInProgress {
+		t.Fatalf("unexpected claim result: %+v", claimRes)
+	}
+	if claimRes.Issue.UpdatedAt == "" {
+		t.Fatalf("expected updated_at timestamp on claimed issue JSON")
 	}
 
 	// 2. Start turn 1 with Gemini Decisions JSON payload.
@@ -732,8 +825,8 @@ func TestHeadlessOrchestrationLifecycleCLI(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &barrier); err != nil {
 		t.Fatalf("decode barrier: %v", err)
 	}
-	if barrier.Complete || barrier.Outcome != "pending" || len(barrier.MissingReviewers) != 1 || barrier.MissingReviewers[0] != "svc-qa" {
-		t.Fatalf("expected pending barrier waiting for svc-qa, got: %+v", barrier)
+	if barrier.Complete || barrier.Outcome != "pending" || !barrier.IsActiveSHA || len(barrier.MissingReviewers) != 1 || barrier.MissingReviewers[0] != "svc-qa" {
+		t.Fatalf("expected pending active-SHA barrier waiting for svc-qa, got: %+v", barrier)
 	}
 
 	// 5. Second reviewer (svc-qa) also flags the same finding + a test gap -> barrier completes as changes_requested.
@@ -877,5 +970,103 @@ func TestImportMarkdownIdempotentCLI(t *testing.T) {
 	}
 	if _, err := runOrchPB(t, mem, srcDir, "turn", "start", iss1.ID, "--runner", "gemini", "--decision-json", "@"+fPath, "--json"); err != nil {
 		t.Fatalf("turn start with @file decision-json: %v", err)
+	}
+}
+
+func TestSubprocessJSONContractAndRecoveryCLI(t *testing.T) {
+	dir := t.TempDir()
+	mem := newMemoryOrchStore("orchd-test", dir)
+
+	// 1. Empty-queue `pb issue claim --json` exits 0 with {"claimed": false, "issue": null}.
+	out, err := runOrchPB(t, mem, dir, "issue", "claim", "--role", "svc-builder", "--json")
+	if err != nil {
+		t.Fatalf("empty-queue claim should exit 0, got err=%v out=%s", err, out)
+	}
+	var emptyClaim model.ClaimIssueResult
+	if err := json.Unmarshal([]byte(out), &emptyClaim); err != nil {
+		t.Fatalf("decode empty claim JSON: %v\n%s", err, out)
+	}
+	if emptyClaim.Claimed || emptyClaim.Issue != nil {
+		t.Fatalf("expected {claimed:false, issue:null}, got %+v", emptyClaim)
+	}
+
+	// 2. Structured JSON error envelope on error with `--json` + non-zero exit code.
+	out, err = runOrchPB(t, mem, dir, "context", "NOPE-999", "--json")
+	if err == nil || model.ExitCode(err) == 0 {
+		t.Fatalf("expected non-zero error for missing issue")
+	}
+	var errEnv model.JSONErrorEnvelope
+	if uErr := json.Unmarshal([]byte(out), &errEnv); uErr != nil {
+		t.Fatalf("expected valid JSON error envelope on stdout, got parse err=%v raw=%q", uErr, out)
+	}
+	if errEnv.Code != model.ErrCodeNotFound || errEnv.Error == "" {
+		t.Fatalf("unexpected error envelope: %+v", errEnv)
+	}
+
+	// 3. Pre-turn orphaned claim recovery (died between claim and turn start): no turn burned!
+	_, _ = mem.CreateIssue(context.Background(), &model.Issue{
+		ID:           "REC-1",
+		Title:        "Crash recovery test",
+		Status:       model.StatusTriaged,
+		Type:         model.TypeTask,
+		Priority:     1,
+		AssignedRole: "svc-builder",
+		MaxTurns:     5,
+	})
+	if _, err := runOrchPB(t, mem, dir, "issue", "claim", "--role", "svc-builder", "--json"); err != nil {
+		t.Fatalf("claim REC-1: %v", err)
+	}
+	out, err = runOrchPB(t, mem, dir, "issue", "recover", "REC-1", "--reason", "systemd unit died pre-turn", "--json")
+	if err != nil {
+		t.Fatalf("recover pre-turn: %v", err)
+	}
+	var rec model.RecoverIssueResult
+	if err := json.Unmarshal([]byte(out), &rec); err != nil {
+		t.Fatalf("decode recover json: %v\n%s", err, out)
+	}
+	if rec.Mode != "pre_turn" || rec.NewStatus != model.StatusTriaged || rec.Issue.TurnCount != 0 || rec.RecoveredTurn != nil {
+		t.Fatalf("unexpected pre-turn recovery result: %+v", rec)
+	}
+
+	// 4. Reviewable `turn complete --outcome completed` REQUIRES --head-sha.
+	if _, err := runOrchPB(t, mem, dir, "issue", "claim", "--role", "svc-builder", "--json"); err != nil {
+		t.Fatalf("re-claim REC-1: %v", err)
+	}
+	if _, err := runOrchPB(t, mem, dir, "turn", "start", "REC-1", "--runner", "claude", "--json"); err != nil {
+		t.Fatalf("turn start 1: %v", err)
+	}
+	out, err = runOrchPB(t, mem, dir, "turn", "complete", "REC-1", "--outcome", "completed", "--json")
+	if err == nil {
+		t.Fatalf("expected validation error when --head-sha omitted for completed turn")
+	}
+	if uErr := json.Unmarshal([]byte(out), &errEnv); uErr != nil || errEnv.Code != model.ErrCodeValidation {
+		t.Fatalf("expected validation_error JSON envelope, got %q (%v)", out, uErr)
+	}
+
+	// 5. Failed/timed_out `turn complete` succeeds WITHOUT --head-sha (head_sha=null, returns to triaged).
+	out, err = runOrchPB(t, mem, dir, "turn", "complete", "REC-1", "--outcome", "timed_out", "--log-path", "/var/log/pb/t1.log", "--json")
+	if err != nil {
+		t.Fatalf("turn complete timed_out without head_sha: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, `"head_sha": null`) || !strings.Contains(out, `"status": "triaged"`) {
+		t.Fatalf("expected head_sha=null and status=triaged, got:\n%s", out)
+	}
+
+	// 6. Mid-turn SIGKILL recovery via `pb issue recover` closes unfinished turn and returns to triaged.
+	if _, err := runOrchPB(t, mem, dir, "issue", "claim", "--role", "svc-builder", "--json"); err != nil {
+		t.Fatalf("claim turn 2: %v", err)
+	}
+	if _, err := runOrchPB(t, mem, dir, "turn", "start", "REC-1", "--runner", "gemini", "--json"); err != nil {
+		t.Fatalf("turn start 2: %v", err)
+	}
+	out, err = runOrchPB(t, mem, dir, "issue", "recover", "REC-1", "--reason", "OOMKilled (exit 137)", "--outcome", "aborted", "--log-path", "/var/log/pb/t2.log", "--json")
+	if err != nil {
+		t.Fatalf("recover mid-turn: %v\n%s", err, out)
+	}
+	if err := json.Unmarshal([]byte(out), &rec); err != nil {
+		t.Fatalf("decode mid-turn recover: %v\n%s", err, out)
+	}
+	if rec.Mode != "mid_turn" || rec.NewStatus != model.StatusTriaged || rec.Issue.TurnCount != 2 || rec.RecoveredTurn == nil || rec.RecoveredTurn.CompletedAt == nil {
+		t.Fatalf("unexpected mid-turn recovery result: %+v", rec)
 	}
 }

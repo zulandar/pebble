@@ -23,6 +23,17 @@ const (
 	EffortMax    = "max"
 )
 
+// Turn outcome values.
+const (
+	OutcomeInReview  = "in_review"
+	OutcomeCompleted = "completed"
+	OutcomeFailed    = "failed"
+	OutcomeAborted   = "aborted"
+	OutcomeTimedOut  = "timed_out"
+	OutcomeBlocked   = "blocked"
+	OutcomeNeedsHuman = "needs_human"
+)
+
 // Review verdict values for issue_reviews.
 const (
 	VerdictApproved         = "approved"
@@ -84,10 +95,10 @@ type IssueTurn struct {
 	LogPath         string          `json:"log_path,omitempty"`
 	CostUSD         float64         `json:"cost_usd,omitempty"`
 	BaseSHA         string          `json:"base_sha,omitempty"`
-	HeadSHA         string          `json:"head_sha,omitempty"`
+	HeadSHA         *string         `json:"head_sha"`
 	Outcome         string          `json:"outcome,omitempty"`
 	StartedAt       string          `json:"started_at"`
-	CompletedAt     string          `json:"completed_at,omitempty"`
+	CompletedAt     *string         `json:"completed_at"`
 }
 
 // IssueReview records a reviewer verdict for a specific (issue, turn, head_sha, reviewer_role).
@@ -173,6 +184,8 @@ type ReviewBarrierResult struct {
 	IssueKey           string          `json:"issue_key"`
 	TurnNumber         int             `json:"turn_number"`
 	HeadSHA            string          `json:"head_sha"`
+	ActiveHeadSHA      string          `json:"active_head_sha,omitempty"`
+	IsActiveSHA        bool            `json:"is_active_sha"`
 	RequiredReviewers  []string        `json:"required_reviewers"`
 	SubmittedReviewers []string        `json:"submitted_reviewers"`
 	MissingReviewers   []string        `json:"missing_reviewers"`
@@ -180,6 +193,31 @@ type ReviewBarrierResult struct {
 	Outcome            string          `json:"outcome"` // "pending" | "approved" | "changes_requested"
 	Reviews            []*IssueReview  `json:"reviews,omitempty"`
 	Findings           []ReviewFinding `json:"findings,omitempty"`
+}
+
+// ClaimIssueResult is the frozen `--json` envelope for `pb issue claim --json`.
+// On an empty queue, exits 0 with {"claimed": false, "issue": null}.
+type ClaimIssueResult struct {
+	Claimed bool   `json:"claimed"`
+	Issue   *Issue `json:"issue"`
+}
+
+// RecoverIssueRequest carries inputs for recovering an orphaned claim or mid-turn crashed issue.
+type RecoverIssueRequest struct {
+	IssueKey string
+	Reason   string
+	Outcome  string // "aborted" (default) | "timed_out" | "failed"
+	LogPath  string
+}
+
+// RecoverIssueResult reports the outcome of `pb issue recover`.
+type RecoverIssueResult struct {
+	Issue          *Issue     `json:"issue"`
+	RecoveredTurn  *IssueTurn `json:"recovered_turn"`
+	Mode           string     `json:"mode"` // "pre_turn" | "mid_turn"
+	PreviousStatus string     `json:"previous_status"`
+	NewStatus      string     `json:"new_status"`
+	Reason         string     `json:"reason"`
 }
 
 // SignoffRequest carries inputs for transactional merger sign-off.
