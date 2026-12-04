@@ -1,7 +1,7 @@
 ---
 id: peb-0f0f
 title: Pre-flight hardening for pebble-orchd subprocess & Postgres RLS contract
-status: in_progress
+status: closed
 type: chore
 priority: 0
 adrs:
@@ -21,9 +21,11 @@ files:
 verify:
   - go test -race -count=1 ./...
 owner: agent-hardening
-lease_until: "2026-12-04T21:45:30Z"
 created_at: "2026-12-04T17:45:30Z"
-updated_at: "2026-12-04T17:45:30Z"
+updated_at: "2026-12-04T17:52:11Z"
+closed_at: "2026-12-04T17:52:11Z"
+close_reason: All 5 pre-flight hardening checks verified with offline race tests, live PostgreSQL 16 integration tests, E2E binary contract check, and CGO_ENABLED=0 build
+verified_commit: d4c825e
 ---
 
 ## Description
