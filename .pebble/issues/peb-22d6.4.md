@@ -1,7 +1,7 @@
 ---
 id: peb-22d6.4
 title: 'Wave 4: Headless Orchestration CLI Commands & One-Command Migration'
-status: open
+status: in_progress
 type: feature
 priority: 0
 parent: peb-22d6
@@ -22,8 +22,10 @@ files:
   - internal/render/orchestration.go
 verify:
   - go test -race ./...
+owner: agent-builder
+lease_until: "2026-12-04T21:10:30Z"
 created_at: "2026-12-04T16:57:52Z"
-updated_at: "2026-12-04T16:57:52Z"
+updated_at: "2026-12-04T17:10:30Z"
 ---
 
 ## Description

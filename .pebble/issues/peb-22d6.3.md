@@ -1,7 +1,7 @@
 ---
 id: peb-22d6.3
 title: 'Wave 3: Database-Enforced RBAC / Row-Level Security & Atomic Task Queue'
-status: in_progress
+status: closed
 type: feature
 priority: 0
 parent: peb-22d6
@@ -24,9 +24,11 @@ files:
 verify:
   - go test -race ./...
 owner: agent-builder
-lease_until: "2026-12-04T21:07:30Z"
 created_at: "2026-12-04T16:57:52Z"
-updated_at: "2026-12-04T17:07:30Z"
+updated_at: "2026-12-04T17:10:30Z"
+closed_at: "2026-12-04T17:10:30Z"
+close_reason: RBAC/RLS policies for all 5 service roles, SKIP LOCKED claim, review barrier trigger, transactional signoff, and pg_notify/LISTEN verified with go test -race ./...
+verified_commit: 8dc1cef
 ---
 
 ## Description
