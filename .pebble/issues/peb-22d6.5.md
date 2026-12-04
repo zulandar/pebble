@@ -1,7 +1,7 @@
 ---
 id: peb-22d6.5
 title: 'Wave 5: Tests, Parity Checks & Docs'
-status: in_progress
+status: closed
 type: feature
 priority: 0
 parent: peb-22d6
@@ -20,9 +20,11 @@ files:
 verify:
   - go test -race ./...
 owner: agent-builder
-lease_until: "2026-12-04T21:13:07Z"
 created_at: "2026-12-04T16:57:52Z"
-updated_at: "2026-12-04T17:13:07Z"
+updated_at: "2026-12-04T17:16:43Z"
+closed_at: "2026-12-04T17:16:43Z"
+close_reason: Offline unit tests + live PostgreSQL 16 integration tests (FTS, SKIP LOCKED, 5-turn cap, review barrier, signoff promotion, RLS, Markdown import) and README verified
+verified_commit: 1d75974
 ---
 
 ## Description
