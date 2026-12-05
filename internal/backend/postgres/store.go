@@ -221,6 +221,8 @@ func scanIssueRow(scanner interface{ Scan(dest ...any) error }) (*model.Issue, i
 		turnCount     int
 		maxTurns      int
 		prNum         *int
+		issueNum      *int
+		commentWM     int64
 		prBranch      string
 		baseBranch    string
 		activeHeadSHA *string
@@ -231,7 +233,7 @@ func scanIssueRow(scanner interface{ Scan(dest ...any) error }) (*model.Issue, i
 	err := scanner.Scan(
 		&dbID, &issueKey, &title, &body, &issueType, &priority, &labels,
 		&fmRaw, &status, &assignedRole, &turnCount, &maxTurns,
-		&prNum, &prBranch, &baseBranch, &activeHeadSHA,
+		&prNum, &issueNum, &commentWM, &prBranch, &baseBranch, &activeHeadSHA,
 		&createdAt, &updatedAt, &closedAt,
 	)
 	if err != nil {
@@ -274,6 +276,10 @@ func scanIssueRow(scanner interface{ Scan(dest ...any) error }) (*model.Issue, i
 	if prNum != nil {
 		iss.ForgejoPRNumber = *prNum
 	}
+	if issueNum != nil {
+		iss.ForgejoIssueNumber = *issueNum
+	}
+	iss.ForgejoCommentWatermark = commentWM
 	if closedAt != nil {
 		iss.ClosedAt = model.FormatTimeUTC(*closedAt)
 	}
@@ -283,7 +289,8 @@ func scanIssueRow(scanner interface{ Scan(dest ...any) error }) (*model.Issue, i
 const selectIssueCols = `
 	id, issue_key, title, body, issue_type, priority, labels,
 	frontmatter, status, assigned_role, turn_count, max_turns,
-	forgejo_pr_number, pr_branch, base_branch, active_head_sha,
+	forgejo_pr_number, forgejo_issue_number, forgejo_comment_watermark,
+	pr_branch, base_branch, active_head_sha,
 	created_at, updated_at, closed_at
 `
 
@@ -365,6 +372,15 @@ func (s *Store) CreateIssue(ctx context.Context, issue *model.Issue) (*model.Iss
 		n := issue.ForgejoPRNumber
 		prNum = &n
 	}
+	var issueNum *int
+	if issue.ForgejoIssueNumber > 0 {
+		n := issue.ForgejoIssueNumber
+		issueNum = &n
+	}
+	commentWM := issue.ForgejoCommentWatermark
+	if commentWM < 0 {
+		commentWM = 0
+	}
 	var closedAt *time.Time
 	if issue.ClosedAt != "" {
 		if t, err := model.ParseTimeFlexible(issue.ClosedAt); err == nil && !t.IsZero() {
@@ -380,16 +396,19 @@ func (s *Store) CreateIssue(ctx context.Context, issue *model.Issue) (*model.Iss
 		INSERT INTO issues (
 			project_id, issue_key, title, body, issue_type, priority, labels,
 			frontmatter, status, assigned_role, turn_count, max_turns,
-			forgejo_pr_number, pr_branch, base_branch, active_head_sha, closed_at
+			forgejo_pr_number, forgejo_issue_number, forgejo_comment_watermark,
+			pr_branch, base_branch, active_head_sha, closed_at
 		) VALUES (
 			$1, $2, $3, $4, $5, $6, $7,
 			$8, $9, $10, $11, $12,
-			$13, $14, $15, NULLIF($16, ''), $17
+			$13, $14, $15,
+			$16, $17, NULLIF($18, ''), $19
 		)
 		RETURNING `+selectIssueCols,
 		projID, issue.ID, issue.Title, issue.Body, issue.Type, issue.Priority, labels,
 		fmBytes, issue.Status, issue.AssignedRole, issue.TurnCount, maxTurns,
-		prNum, issue.PRBranch, issue.BaseBranch, issue.ActiveHeadSHA, closedAt,
+		prNum, issueNum, commentWM,
+		issue.PRBranch, issue.BaseBranch, issue.ActiveHeadSHA, closedAt,
 	))
 	if err != nil {
 		return nil, mapPGError("create issue "+issue.ID, err)
@@ -398,12 +417,15 @@ func (s *Store) CreateIssue(ctx context.Context, issue *model.Issue) (*model.Iss
 	if err := s.syncIssueDependencies(ctx, projID, dbID, issue.BlockedBy); err != nil {
 		return nil, err
 	}
-	_ = s.notifyEvent(ctx, model.Event{
-		Type:     "issue.created",
-		Project:  s.projectSlug,
-		IssueKey: saved.ID,
-		Status:   saved.Status,
-	})
+	// Draft issues must not emit actionable pebble_events until explicitly published.
+	if saved.Status != model.StatusDraft {
+		_ = s.notifyEvent(ctx, model.Event{
+			Type:     "issue.created",
+			Project:  s.projectSlug,
+			IssueKey: saved.ID,
+			Status:   saved.Status,
+		})
+	}
 	return saved, nil
 }
 
@@ -429,6 +451,15 @@ func (s *Store) UpdateIssue(ctx context.Context, issue *model.Issue) (*model.Iss
 		n := issue.ForgejoPRNumber
 		prNum = &n
 	}
+	var issueNum *int
+	if issue.ForgejoIssueNumber > 0 {
+		n := issue.ForgejoIssueNumber
+		issueNum = &n
+	}
+	commentWM := issue.ForgejoCommentWatermark
+	if commentWM < 0 {
+		commentWM = 0
+	}
 	var closedAt *time.Time
 	if issue.ClosedAt != "" {
 		if t, err := model.ParseTimeFlexible(issue.ClosedAt); err == nil && !t.IsZero() {
@@ -453,16 +484,18 @@ func (s *Store) UpdateIssue(ctx context.Context, issue *model.Issue) (*model.Iss
 			turn_count = $11,
 			max_turns = $12,
 			forgejo_pr_number = $13,
-			pr_branch = $14,
-			base_branch = $15,
-			active_head_sha = NULLIF($16, ''),
-			closed_at = $17,
+			forgejo_issue_number = $14,
+			forgejo_comment_watermark = $15,
+			pr_branch = $16,
+			base_branch = $17,
+			active_head_sha = NULLIF($18, ''),
+			closed_at = $19,
 			updated_at = NOW()
 		WHERE project_id = $1 AND issue_key = $2
 		RETURNING `+selectIssueCols,
 		projID, issue.ID, issue.Title, issue.Body, issue.Type, issue.Priority, labels,
 		fmBytes, issue.Status, issue.AssignedRole, issue.TurnCount, maxTurns,
-		prNum, issue.PRBranch, issue.BaseBranch, issue.ActiveHeadSHA, closedAt,
+		prNum, issueNum, commentWM, issue.PRBranch, issue.BaseBranch, issue.ActiveHeadSHA, closedAt,
 	))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, model.ErrConflict("issue %q not found or update rejected by RLS policy", issue.ID)
@@ -474,12 +507,14 @@ func (s *Store) UpdateIssue(ctx context.Context, issue *model.Issue) (*model.Iss
 	if err := s.syncIssueDependencies(ctx, projID, dbID, issue.BlockedBy); err != nil {
 		return nil, err
 	}
-	_ = s.notifyEvent(ctx, model.Event{
-		Type:     "issue.updated",
-		Project:  s.projectSlug,
-		IssueKey: saved.ID,
-		Status:   saved.Status,
-	})
+	if saved.Status != model.StatusDraft {
+		_ = s.notifyEvent(ctx, model.Event{
+			Type:     "issue.updated",
+			Project:  s.projectSlug,
+			IssueKey: saved.ID,
+			Status:   saved.Status,
+		})
+	}
 	return saved, nil
 }
 

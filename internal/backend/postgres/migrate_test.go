@@ -46,6 +46,26 @@ func TestEmbeddedMigrationsContainRequiredSchema(t *testing.T) {
 			t.Errorf("migration %s missing required SQL snippet: %q", migs[0].Name, needle)
 		}
 	}
+
+	if len(migs) < 3 {
+		t.Fatalf("expected at least 3 embedded migrations (including 003_scrum_intake_and_drafts.sql), got %d", len(migs))
+	}
+	mig003 := migs[2]
+	if mig003.Name != "003_scrum_intake_and_drafts.sql" {
+		t.Fatalf("expected migration[2] to be 003_scrum_intake_and_drafts.sql, got %q", mig003.Name)
+	}
+	for _, needle := range []string{
+		"'draft'",
+		"forgejo_issue_number INTEGER",
+		"forgejo_comment_watermark BIGINT NOT NULL DEFAULT 0",
+		"ON issues (project_id, forgejo_issue_number)",
+		"WHERE forgejo_issue_number IS NOT NULL",
+		"CHECK (turn_number >= 1)",
+	} {
+		if !strings.Contains(mig003.SQL, needle) {
+			t.Errorf("migration %s missing required SQL snippet: %q", mig003.Name, needle)
+		}
+	}
 }
 
 func TestGenerateProjectIssueKey(t *testing.T) {

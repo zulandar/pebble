@@ -90,6 +90,7 @@ func NewRootCmd(app *App) *cobra.Command {
 		newShowCmd(app),
 		newNextCmd(app),
 		newNewCmd(app),
+		newPublishCmd(app),
 		newUpdateCmd(app),
 		newCloseCmd(app),
 		newBatchCmd(app),

@@ -16,6 +16,7 @@ const (
 
 // Issue status values.
 const (
+	StatusDraft            = "draft"
 	StatusOpen             = "open"
 	StatusTriaged          = "triaged"
 	StatusInProgress       = "in_progress"
@@ -121,13 +122,15 @@ type Issue struct {
 	VerifiedCommit string   `yaml:"verified_commit,omitempty" json:"verified_commit,omitempty"`
 
 	// Multi-project orchestration metadata (primarily used by the PostgreSQL backend).
-	AssignedRole    string `yaml:"assigned_role,omitempty" json:"assigned_role,omitempty"`
-	TurnCount       int    `yaml:"turn_count,omitempty" json:"turn_count,omitempty"`
-	MaxTurns        int    `yaml:"max_turns,omitempty" json:"max_turns,omitempty"`
-	ForgejoPRNumber int    `yaml:"forgejo_pr_number,omitempty" json:"forgejo_pr_number,omitempty"`
-	PRBranch        string `yaml:"pr_branch,omitempty" json:"pr_branch,omitempty"`
-	BaseBranch      string `yaml:"base_branch,omitempty" json:"base_branch,omitempty"`
-	ActiveHeadSHA   string `yaml:"active_head_sha,omitempty" json:"active_head_sha,omitempty"`
+	AssignedRole            string `yaml:"assigned_role,omitempty" json:"assigned_role,omitempty"`
+	TurnCount               int    `yaml:"turn_count,omitempty" json:"turn_count,omitempty"`
+	MaxTurns                int    `yaml:"max_turns,omitempty" json:"max_turns,omitempty"`
+	ForgejoPRNumber         int    `yaml:"forgejo_pr_number,omitempty" json:"forgejo_pr_number,omitempty"`
+	ForgejoIssueNumber      int    `yaml:"forgejo_issue_number,omitempty" json:"forgejo_issue_number,omitempty"`
+	ForgejoCommentWatermark int64  `yaml:"forgejo_comment_watermark,omitempty" json:"forgejo_comment_watermark,omitempty"`
+	PRBranch                string `yaml:"pr_branch,omitempty" json:"pr_branch,omitempty"`
+	BaseBranch              string `yaml:"base_branch,omitempty" json:"base_branch,omitempty"`
+	ActiveHeadSHA           string `yaml:"active_head_sha,omitempty" json:"active_head_sha,omitempty"`
 
 	Body string `yaml:"-" json:"body,omitempty"`
 	Path string `yaml:"-" json:"-"`
@@ -219,7 +222,7 @@ type BatchUpdateItem struct {
 
 func ValidIssueStatus(s string) bool {
 	switch s {
-	case StatusOpen, StatusTriaged, StatusInProgress, StatusInReview,
+	case StatusDraft, StatusOpen, StatusTriaged, StatusInProgress, StatusInReview,
 		StatusChangesRequested, StatusApproved, StatusSignedOff,
 		StatusBlocked, StatusNeedsHuman, StatusClosed, StatusDeferred:
 		return true

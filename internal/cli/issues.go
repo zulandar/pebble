@@ -376,6 +376,7 @@ func newNewCmd(app *App) *cobra.Command {
 		verifyCmds     []string
 		desc           string
 		acceptance     string
+		forgejoIssue   int
 	)
 
 	cmd := &cobra.Command{
@@ -444,25 +445,29 @@ func newNewCmd(app *App) *cobra.Command {
 				if strings.TrimSpace(status) != "" {
 					issStatus = strings.TrimSpace(status)
 				}
+				if forgejoIssue < 0 {
+					return model.ErrValidation("invalid --forgejo-issue %d (must be >= 0)", forgejoIssue)
+				}
 
 				nowStr := model.FormatTimeUTC(app.now())
 				created = &model.Issue{
-					ID:             id,
-					Title:          title,
-					Status:         issStatus,
-					Type:           issueType,
-					Priority:       priority,
-					Parent:         parent,
-					BlockedBy:      blockers,
-					DiscoveredFrom: discoveredFrom,
-					ADRs:           model.DedupeStrings(normADRs),
-					Labels:         model.DedupeStrings(splitCommaFlags(labels)),
-					Files:          model.NormalizePaths(splitCommaFlags(files)),
-					Verify:         verifyCmds,
-					AssignedRole:   strings.TrimSpace(assignedRole),
-					CreatedAt:      nowStr,
-					UpdatedAt:      nowStr,
-					Body:           store.BuildIssueBody(desc, acceptance),
+					ID:                 id,
+					Title:              title,
+					Status:             issStatus,
+					Type:               issueType,
+					Priority:           priority,
+					Parent:             parent,
+					BlockedBy:          blockers,
+					DiscoveredFrom:     discoveredFrom,
+					ADRs:               model.DedupeStrings(normADRs),
+					Labels:             model.DedupeStrings(splitCommaFlags(labels)),
+					Files:              model.NormalizePaths(splitCommaFlags(files)),
+					Verify:             verifyCmds,
+					AssignedRole:       strings.TrimSpace(assignedRole),
+					ForgejoIssueNumber: forgejoIssue,
+					CreatedAt:          nowStr,
+					UpdatedAt:          nowStr,
+					Body:               store.BuildIssueBody(desc, acceptance),
 				}
 				if err := created.Validate(); err != nil {
 					return err
@@ -495,10 +500,10 @@ func newNewCmd(app *App) *cobra.Command {
 
 	cmd.Flags().StringVar(&issueType, "type", model.TypeTask, "Issue type (task|bug|feature|epic|chore)")
 	cmd.Flags().IntVar(&priority, "priority", 2, "Priority (0=critical .. 4=backlog)")
-	cmd.Flags().StringVar(&status, "status", "", "Initial status (default open)")
+	cmd.Flags().StringVar(&status, "status", "", "Initial status (draft|open|triaged; default open)")
 	cmd.Flags().StringVar(&assignedRole, "role", "", "Assigned orchestration role (e.g. svc-builder)")
 	cmd.Flags().StringVar(&parent, "parent", "", "Parent issue/epic ID")
-	cmd.Flags().StringSliceVar(&blockedBy, "blocked-by", nil, "Blocker issue IDs (repeatable)")
+	cmd.Flags().StringSliceVar(&blockedBy, "blocked-by", nil, "Blocker issue IDs (comma-separated or repeatable)")
 	cmd.Flags().StringVar(&discoveredFrom, "discovered-from", "", "Source issue ID where this work was discovered")
 	cmd.Flags().StringSliceVar(&adrs, "adr", nil, "Explicit governing ADR IDs (repeatable)")
 	cmd.Flags().StringSliceVar(&labels, "label", nil, "Labels (repeatable)")
@@ -506,6 +511,102 @@ func newNewCmd(app *App) *cobra.Command {
 	cmd.Flags().StringArrayVar(&verifyCmds, "verify", nil, "Verification shell command (repeatable)")
 	cmd.Flags().StringVar(&desc, "desc", "", "Issue description")
 	cmd.Flags().StringVar(&acceptance, "acceptance", "", "Acceptance criteria")
+	cmd.Flags().IntVar(&forgejoIssue, "forgejo-issue", 0, "Linked Forgejo issue number")
+	return cmd
+}
+
+func newPublishCmd(app *App) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "publish <key> [<key>...]",
+		Short: "Atomically publish one or more draft issues to triaged (assigned_role=svc-builder)",
+		Args:  cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			st, err := app.openBackend(ctx)
+			if err != nil {
+				return err
+			}
+			defer st.Close()
+
+			var published []*model.Issue
+			err = st.WithTx(ctx, func(tx backend.Store) error {
+				allIssues, err := tx.AllIssues(ctx)
+				if err != nil {
+					return err
+				}
+				byID := make(map[string]*model.Issue, len(allIssues))
+				for _, x := range allIssues {
+					byID[x.ID] = x
+				}
+
+				targetIDs := model.DedupeStrings(args)
+				targets := make([]*model.Issue, 0, len(targetIDs))
+				for _, id := range targetIDs {
+					iss, ok := byID[id]
+					if !ok || iss == nil {
+						_, err := findIssueOrSuggest(ctx, tx, id)
+						return err
+					}
+					if iss.Status != model.StatusDraft {
+						return model.ErrValidation("cannot publish %s: status is %q (only draft issues can be published)", iss.ID, iss.Status)
+					}
+					targets = append(targets, iss)
+				}
+
+				// Validate no missing/self dependencies on any issue being published.
+				for _, iss := range targets {
+					if iss.Parent != "" {
+						if iss.Parent == iss.ID {
+							return model.ErrValidation("cannot publish %s: issue cannot be its own parent", iss.ID)
+						}
+						if _, ok := byID[iss.Parent]; !ok {
+							return model.ErrValidation("cannot publish %s: missing parent dependency %q", iss.ID, iss.Parent)
+						}
+					}
+					for _, b := range iss.BlockedBy {
+						if b == iss.ID {
+							return model.ErrValidation("cannot publish %s: self-dependency detected", iss.ID)
+						}
+						if _, ok := byID[b]; !ok {
+							return model.ErrValidation("cannot publish %s: missing blocker dependency %q", iss.ID, b)
+						}
+					}
+				}
+
+				// Validate no cyclic dependencies reachable from any published issue.
+				g := graph.Build(allIssues)
+				if cycle := g.DetectCycleFrom(targetIDs...); cycle != nil {
+					return model.ErrValidation("cannot publish: cycle detected: %s", graph.FormatCycle(cycle))
+				}
+
+				nowStr := model.FormatTimeUTC(app.now())
+				for _, iss := range targets {
+					iss.Status = model.StatusTriaged
+					iss.AssignedRole = "svc-builder"
+					iss.UpdatedAt = nowStr
+					saved, err := tx.UpdateIssue(ctx, iss)
+					if err != nil {
+						return err
+					}
+					published = append(published, saved)
+				}
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+
+			if app.JSON {
+				return render.WriteJSON(app.Out, map[string]any{
+					"published": published,
+				})
+			}
+			for _, iss := range published {
+				fmt.Fprintf(app.Out, "Published %s [%s] (role=%s): %s\n", iss.ID, iss.Status, iss.AssignedRole, iss.Title)
+			}
+			return nil
+		},
+	}
 	return cmd
 }
 
@@ -527,11 +628,16 @@ func newUpdateCmd(app *App) *cobra.Command {
 		rmBlockers   []string
 		addADRs      []string
 		rmADRs       []string
-		addFiles     []string
-		addVerify    []string
-		desc         string
-		acceptance   string
-		note         string
+		addFiles         []string
+		verifyCmds       []string
+		addVerify        []string
+		desc             string
+		acceptance       string
+		note             string
+		maxTurns         int
+		addTurns         int
+		forgejoIssue     int
+		commentWatermark int64
 	)
 
 	cmd := &cobra.Command{
@@ -541,6 +647,9 @@ func newUpdateCmd(app *App) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if claim && unclaim {
 				return model.ErrValidation("cannot specify both --claim and --unclaim")
+			}
+			if cmd.Flags().Changed("max-turns") && cmd.Flags().Changed("add-turns") {
+				return model.ErrValidation("cannot specify both --max-turns and --add-turns")
 			}
 
 			ctx := cmd.Context()
@@ -615,8 +724,45 @@ func newUpdateCmd(app *App) *cobra.Command {
 				if len(addFiles) > 0 {
 					iss.Files = model.NormalizePaths(append(iss.Files, splitCommaFlags(addFiles)...))
 				}
+				if cmd.Flags().Changed("verify") {
+					iss.Verify = append([]string(nil), verifyCmds...)
+				}
 				if len(addVerify) > 0 {
 					iss.Verify = append(iss.Verify, addVerify...)
+				}
+				if cmd.Flags().Changed("max-turns") {
+					if maxTurns < 1 {
+						return model.ErrValidation("invalid --max-turns %d (must be >= 1)", maxTurns)
+					}
+					if maxTurns < iss.TurnCount {
+						return model.ErrValidation("invalid --max-turns %d (cannot be less than current turn_count %d)", maxTurns, iss.TurnCount)
+					}
+					iss.MaxTurns = maxTurns
+				}
+				if cmd.Flags().Changed("add-turns") {
+					if addTurns <= 0 {
+						return model.ErrValidation("invalid --add-turns %d (must be > 0)", addTurns)
+					}
+					baseMax := iss.MaxTurns
+					if baseMax <= 0 {
+						baseMax = model.DefaultMaxTurns
+					}
+					if baseMax < iss.TurnCount {
+						baseMax = iss.TurnCount
+					}
+					iss.MaxTurns = baseMax + addTurns
+				}
+				if cmd.Flags().Changed("forgejo-issue") {
+					if forgejoIssue < 0 {
+						return model.ErrValidation("invalid --forgejo-issue %d (must be >= 0)", forgejoIssue)
+					}
+					iss.ForgejoIssueNumber = forgejoIssue
+				}
+				if cmd.Flags().Changed("comment-watermark") {
+					if commentWatermark < 0 {
+						return model.ErrValidation("invalid --comment-watermark %d (must be >= 0)", commentWatermark)
+					}
+					iss.ForgejoCommentWatermark = commentWatermark
 				}
 
 				if len(addADRs) > 0 {
@@ -737,10 +883,15 @@ func newUpdateCmd(app *App) *cobra.Command {
 	cmd.Flags().StringSliceVar(&addADRs, "add-adr", nil, "Add governing ADR ID(s)")
 	cmd.Flags().StringSliceVar(&rmADRs, "rm-adr", nil, "Remove governing ADR ID(s)")
 	cmd.Flags().StringSliceVar(&addFiles, "add-file", nil, "Add relevant file path(s)")
+	cmd.Flags().StringArrayVar(&verifyCmds, "verify", nil, "Set/replace verification shell command(s) (repeatable)")
 	cmd.Flags().StringArrayVar(&addVerify, "add-verify", nil, "Add verification command")
 	cmd.Flags().StringVar(&desc, "desc", "", "Set/replace ## Description section")
 	cmd.Flags().StringVar(&acceptance, "acceptance", "", "Set/replace ## Acceptance Criteria section")
 	cmd.Flags().StringVar(&note, "note", "", "Append timestamped note to ## Notes")
+	cmd.Flags().IntVar(&maxTurns, "max-turns", 0, "Set issue max_turns ceiling (>= 1 and >= turn_count)")
+	cmd.Flags().IntVar(&addTurns, "add-turns", 0, "Increment issue max_turns by N turns")
+	cmd.Flags().IntVar(&forgejoIssue, "forgejo-issue", 0, "Set linked Forgejo issue number (0 clears)")
+	cmd.Flags().Int64Var(&commentWatermark, "comment-watermark", 0, "Set Forgejo comment watermark ID")
 	return cmd
 }
 
