@@ -612,9 +612,10 @@ func newPublishCmd(app *App) *cobra.Command {
 
 func newUpdateCmd(app *App) *cobra.Command {
 	var (
-		title        string
-		status       string
-		priority     int
+		title            string
+		issueType        string
+		status           string
+		priority         int
 		assignedRole string
 		claim        bool
 		unclaim      bool
@@ -683,6 +684,12 @@ func newUpdateCmd(app *App) *cobra.Command {
 
 				if cmd.Flags().Changed("title") {
 					iss.Title = strings.TrimSpace(title)
+				}
+				if cmd.Flags().Changed("type") {
+					if !model.ValidIssueType(issueType) {
+						return model.ErrValidation("invalid issue type %q (must be task, bug, feature, epic, or chore)", issueType)
+					}
+					iss.Type = issueType
 				}
 				if cmd.Flags().Changed("priority") {
 					iss.Priority = priority
@@ -867,6 +874,7 @@ func newUpdateCmd(app *App) *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&title, "title", "", "Update issue title")
+	cmd.Flags().StringVar(&issueType, "type", "", "Update issue type (task|bug|feature|epic|chore)")
 	cmd.Flags().StringVar(&status, "status", "", "Update issue status")
 	cmd.Flags().IntVar(&priority, "priority", -1, "Update priority (0..4)")
 	cmd.Flags().StringVar(&assignedRole, "role", "", "Update assigned orchestration role")
