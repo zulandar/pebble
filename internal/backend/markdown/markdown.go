@@ -217,7 +217,31 @@ func (s *Store) ClaimNextIssue(ctx context.Context, opts backend.ClaimOptions) (
 		if len(candidates) == 0 {
 			return model.ErrNotFound("no ready issues found matching filters. Run 'pb list' to inspect all issues.")
 		}
-		selected := candidates[0].Issue
+		var selected *model.Issue
+		for _, cand := range candidates {
+			overlaps := false
+			if len(cand.Issue.Files) > 0 {
+				for _, other := range issues {
+					if other.ID == cand.Issue.ID || !model.IsActiveFileLockStatus(other.Status) {
+						continue
+					}
+					if other.Status == model.StatusInProgress && other.IsLeaseExpired(now) {
+						continue
+					}
+					if model.FilesOverlap(cand.Issue.Files, other.Files) {
+						overlaps = true
+						break
+					}
+				}
+			}
+			if !overlaps {
+				selected = cand.Issue
+				break
+			}
+		}
+		if selected == nil {
+			return model.ErrNotFound("no ready issues found matching filters (remaining ready issues overlap files with active issues).")
+		}
 		selected.Status = model.StatusInProgress
 		selected.Owner = owner
 		if opts.Role != "" {

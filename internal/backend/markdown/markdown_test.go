@@ -129,3 +129,76 @@ func TestMarkdownBackendStoreContract(t *testing.T) {
 		t.Fatalf("expected exit code 1, got %d (%v)", model.ExitCode(err), err)
 	}
 }
+
+func TestMarkdownClaimNextIssueSkipsOverlappingFiles(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	if _, err := store.Init(dir, "ov", "docs/adr"); err != nil {
+		t.Fatalf("store.Init: %v", err)
+	}
+	st, err := markdown.Open(dir)
+	if err != nil {
+		t.Fatalf("markdown.Open: %v", err)
+	}
+	defer st.Close()
+
+	now := time.Date(2026, 12, 10, 21, 0, 0, 0, time.UTC)
+	nowStr := model.FormatTimeUTC(now)
+
+	mustCreate := func(id string, prio int, files []string) {
+		t.Helper()
+		_, err := st.CreateIssue(ctx, &model.Issue{
+			ID:        id,
+			Title:     "Task " + id,
+			Status:    model.StatusOpen,
+			Type:      model.TypeTask,
+			Priority:  prio,
+			Files:     files,
+			CreatedAt: nowStr,
+			UpdatedAt: nowStr,
+		})
+		if err != nil {
+			t.Fatalf("CreateIssue(%s): %v", id, err)
+		}
+	}
+
+	mustCreate("ov-0001", 1, []string{"internal/handlers/email.go", "internal/router.go"})
+	mustCreate("ov-0002", 1, []string{"internal/router.go", "internal/handlers/ticket.go"}) // overlaps ov-0001
+	mustCreate("ov-0003", 2, []string{"frontend/src/App.vue"})                            // disjoint from ov-0001
+
+	// 1. First claim picks ov-0001.
+	c1, err := st.ClaimNextIssue(ctx, backend.ClaimOptions{Owner: "b1", Role: "svc-builder", Now: now, TTL: time.Hour})
+	if err != nil || c1.ID != "ov-0001" {
+		t.Fatalf("first claim = (%+v, %v), want ov-0001", c1, err)
+	}
+
+	// 2. Second claim must skip ov-0002 (overlaps router.go) and pick disjoint ov-0003.
+	c2, err := st.ClaimNextIssue(ctx, backend.ClaimOptions{Owner: "b2", Role: "svc-builder", Now: now, TTL: time.Hour})
+	if err != nil || c2.ID != "ov-0003" {
+		t.Fatalf("second claim = (%+v, %v), want ov-0003 (skipping overlapping ov-0002)", c2, err)
+	}
+
+	// 3. Third claim must return ErrNotFound because ov-0002 still overlaps active ov-0001.
+	if c3, err := st.ClaimNextIssue(ctx, backend.ClaimOptions{Owner: "b3", Role: "svc-builder", Now: now, TTL: time.Hour}); err == nil {
+		t.Fatalf("expected ErrNotFound while ov-0001 holds router.go lock, got %+v", c3)
+	}
+
+	// 4. Moving ov-0001 to in_review keeps the lock active.
+	c1.Status = model.StatusInReview
+	if _, err := st.UpdateIssue(ctx, c1); err != nil {
+		t.Fatalf("UpdateIssue in_review: %v", err)
+	}
+	if c3, err := st.ClaimNextIssue(ctx, backend.ClaimOptions{Owner: "b3", Role: "svc-builder", Now: now, TTL: time.Hour}); err == nil {
+		t.Fatalf("expected ErrNotFound while ov-0001 is in_review, got %+v", c3)
+	}
+
+	// 5. Once ov-0001 reaches signed_off, ov-0002 becomes claimable.
+	c1.Status = model.StatusSignedOff
+	if _, err := st.UpdateIssue(ctx, c1); err != nil {
+		t.Fatalf("UpdateIssue signed_off: %v", err)
+	}
+	c3, err := st.ClaimNextIssue(ctx, backend.ClaimOptions{Owner: "b3", Role: "svc-builder", Now: now, TTL: time.Hour})
+	if err != nil || c3.ID != "ov-0002" {
+		t.Fatalf("claim after signed_off = (%+v, %v), want ov-0002", c3, err)
+	}
+}

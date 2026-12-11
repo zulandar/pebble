@@ -352,6 +352,69 @@ func NormalizePaths(paths []string) []string {
 	return out
 }
 
+// IsActiveFileLockStatus reports whether an issue in this status holds an active
+// unmerged branch/PR whose declared files should not be edited concurrently by
+// another builder in the same project.
+func IsActiveFileLockStatus(status string) bool {
+	switch status {
+	case StatusInProgress, StatusInReview, StatusApproved:
+		return true
+	default:
+		return false
+	}
+}
+
+func cleanOverlapPath(p string) string {
+	n := NormalizePath(p)
+	for {
+		switch {
+		case strings.HasSuffix(n, "/**"):
+			n = strings.TrimSuffix(n, "/**")
+		case strings.HasSuffix(n, "/*"):
+			n = strings.TrimSuffix(n, "/*")
+		case strings.HasSuffix(n, "/"):
+			n = strings.TrimSuffix(n, "/")
+		default:
+			goto done
+		}
+	}
+done:
+	if n == "" || n == "." || n == "*" || n == "**" {
+		return ""
+	}
+	return n
+}
+
+// PathsOverlap reports whether two normalized repository paths or directory scopes
+// refer to the same file or one contains the other as a directory prefix.
+func PathsOverlap(a, b string) bool {
+	pa := cleanOverlapPath(a)
+	pb := cleanOverlapPath(b)
+	if pa == "" || pb == "" {
+		return false
+	}
+	if pa == pb {
+		return true
+	}
+	return strings.HasPrefix(pa, pb+"/") || strings.HasPrefix(pb, pa+"/")
+}
+
+// FilesOverlap reports whether any path/scope in a overlaps any path/scope in b.
+// Empty slices never overlap.
+func FilesOverlap(a, b []string) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	for _, pa := range a {
+		for _, pb := range b {
+			if PathsOverlap(pa, pb) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // DedupeStrings trims and deduplicates strings while preserving order.
 func DedupeStrings(items []string) []string {
 	if len(items) == 0 {

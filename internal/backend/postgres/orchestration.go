@@ -90,11 +90,43 @@ func (s *Store) ClaimNextIssue(ctx context.Context, opts backend.ClaimOptions) (
 			}
 		}
 
-		var (
-			candDBID int64
-			fmRaw    []byte
-		)
-		err = pgTx.exec.QueryRow(ctx, `
+		// Serialize concurrent claims within the same project so two simultaneous
+		// builders cannot both claim issues with overlapping frontmatter.files.
+		if _, err := pgTx.exec.Exec(ctx, `SELECT pg_advisory_xact_lock($1::bigint)`, int64(706562000000)+projID); err != nil {
+			return mapPGError("claim next issue project lock", err)
+		}
+
+		// Collect declared file scopes from currently active unmerged issues in this project.
+		var activeFiles []string
+		activeRows, err := pgTx.exec.Query(ctx, `
+			SELECT frontmatter->'files'
+			FROM issues
+			WHERE project_id = $1
+			  AND status IN ('in_progress', 'in_review', 'approved')
+			  AND jsonb_typeof(frontmatter->'files') = 'array'
+			  AND jsonb_array_length(frontmatter->'files') > 0
+		`, projID)
+		if err != nil {
+			return mapPGError("claim next issue active files", err)
+		}
+		for activeRows.Next() {
+			var rawFiles []byte
+			if scanErr := activeRows.Scan(&rawFiles); scanErr != nil {
+				activeRows.Close()
+				return mapPGError("scan active issue files", scanErr)
+			}
+			var files []string
+			if len(rawFiles) > 0 && json.Unmarshal(rawFiles, &files) == nil {
+				activeFiles = append(activeFiles, files...)
+			}
+		}
+		if err := activeRows.Err(); err != nil {
+			activeRows.Close()
+			return mapPGError("iterate active issue files", err)
+		}
+		activeRows.Close()
+
+		rows, err := pgTx.exec.Query(ctx, `
 			SELECT i.id, i.frontmatter
 			FROM issues i
 			WHERE i.project_id = $1
@@ -112,13 +144,46 @@ func (s *Store) ClaimNextIssue(ctx context.Context, opts backend.ClaimOptions) (
 			  )
 			ORDER BY i.priority ASC, i.created_at ASC, i.id ASC
 			FOR UPDATE OF i SKIP LOCKED
-			LIMIT 1
-		`, projID, statuses, role, strings.TrimSpace(opts.Type), strings.TrimSpace(opts.Label)).Scan(&candDBID, &fmRaw)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return model.ErrNotFound("no claimable ready issues found for project %q", pgTx.projectSlug)
-		}
+		`, projID, statuses, role, strings.TrimSpace(opts.Type), strings.TrimSpace(opts.Label))
 		if err != nil {
 			return mapPGError("claim next issue", err)
+		}
+
+		var (
+			candDBID          int64
+			fmRaw             []byte
+			found             bool
+			skippedForOverlap bool
+		)
+		for rows.Next() {
+			var id int64
+			var raw []byte
+			if scanErr := rows.Scan(&id, &raw); scanErr != nil {
+				rows.Close()
+				return mapPGError("scan claimable issue", scanErr)
+			}
+			if len(activeFiles) > 0 && len(raw) > 0 {
+				var candFM issueFrontmatter
+				if json.Unmarshal(raw, &candFM) == nil && model.FilesOverlap(candFM.Files, activeFiles) {
+					skippedForOverlap = true
+					continue
+				}
+			}
+			candDBID = id
+			fmRaw = raw
+			found = true
+			break
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return mapPGError("iterate claimable issues", err)
+		}
+		rows.Close()
+		if !found {
+			if skippedForOverlap {
+				return model.ErrNotFound("no claimable ready issues found for project %q (ready issues overlap files with active issues)", pgTx.projectSlug)
+			}
+			return model.ErrNotFound("no claimable ready issues found for project %q", pgTx.projectSlug)
 		}
 
 		var fm issueFrontmatter
